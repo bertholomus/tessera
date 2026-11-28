@@ -1,14 +1,10 @@
 //! Single-launch in-place Metal RoPE kernel.
 
 use tessera_graph::{DType, Pairs, Stage};
-use tessera_lower::Backend;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
-use tessera_lower::{
-    Arg, ByBackend, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("metal.metal");
 const THREADS: usize = 128;
 
@@ -66,13 +62,7 @@ struct RopeMetal {
 }
 
 fn metal_needs() -> Needs {
-    Needs {
-        lanes: 32,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
-    }
+    Needs::metal(THREADS, 0)
 }
 
 fn metal_accepts(k: &RopeMetal, input: usize, form: &dyn Stored) -> bool {
@@ -89,10 +79,7 @@ fn metal_emits(k: &RopeMetal, form: &dyn Stored) -> bool {
 
 fn metal_source(k: &RopeMetal) -> Source {
     let fi = fmt_idx(k.form).expect("verified form");
-    Source::Fixed {
-        text: ByBackend([SOURCE, "", ""]),
-        entry: ENTRIES[fi][usize::from(k.adjacent)],
-    }
+    Source::metal(SOURCE, ENTRIES[fi][usize::from(k.adjacent)])
 }
 
 fn metal_load(k: &RopeMetal, _: usize) -> Option<Load> {
