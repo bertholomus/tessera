@@ -1,32 +1,31 @@
 //! Kernels and their lowering rules. Linking this crate registers them.
 
-mod add_rms_norm;
 mod allow;
 mod argmax;
-mod batched;
+pub mod batched;
 mod by_sum;
 mod cast;
 mod causal;
 mod gather;
 mod hadamard;
-mod lane_norm;
+mod l2_clip;
+mod log_scale;
 mod mask;
 mod mean;
 mod neighbours;
-mod rms_norm;
+mod norm;
+mod radix;
 mod rope;
 mod softmax;
+mod softmax_lanes;
 mod take;
 mod view;
 
-pub use gather::Gather;
-pub use hadamard::{BLOCK, Four, Hadamard, spin, spin_inline};
-pub use mean::Mean;
-pub use rms_norm::RmsNorm;
-pub use rope::Rope;
-pub use softmax::Softmax;
+pub use hadamard::{BLOCK, spin, spin_inline};
+pub use norm::rms_norm::RmsNorm;
 
 use tessera_codegen::prelude::LANES;
+pub(crate) use tessera_lower::knob as __knob;
 use tessera_work::{Load, Ops};
 
 /// Elements one wide load brings a lane.
@@ -50,7 +49,7 @@ pub(crate) fn per_lane_row(rows: usize, width: usize, trip: Ops, shared: f64) ->
     }
 }
 
-/// One thread per row of `width`, along that row alone.
+/// One thread per row of `width`, reading each row twice.
 pub(crate) fn per_row(rows: usize, width: usize, trip: Ops, shared: f64) -> Load {
     let all = 4.0 * (rows * width) as f64;
     Load {
@@ -58,9 +57,9 @@ pub(crate) fn per_row(rows: usize, width: usize, trip: Ops, shared: f64) -> Load
         group: 256,
         trips: width as f64,
         trip,
-        reads: vec![all, shared],
+        reads: vec![2.0 * all, shared],
         written: all,
-        flight: 64.0,
+        flight: 4.0,
         ..Load::default()
     }
 }

@@ -59,6 +59,24 @@ impl<'a> Printer<'a> {
         self.refused.get_or_insert(what);
     }
 
+    /// Zeros tile accumulators, directly on Metal or in shadow floats.
+    fn zero_tiles(&mut self, acc: &str, tm: &str, tn: &str) {
+        self.line("#pragma unroll".into());
+        self.line(format!("for (u32 i = 0; i < {tm}; i++) {{"));
+        self.line("    #pragma unroll".into());
+        self.line(format!("    for (u32 j = 0; j < {tn}; j++) {{"));
+        self.line("#ifdef TILE_DIRECT".into());
+        self.line(format!("        TILE_ZERO({acc}_t[i][j]);"));
+        self.line("#else".into());
+        self.line("        #pragma unroll".into());
+        self.line("        for (u32 e = 0; e < TILE_COUNT; e++) {".into());
+        self.line(format!("            {acc}[i][j][e] = 0.0f;"));
+        self.line("        }".into());
+        self.line("#endif".into());
+        self.line("    }".into());
+        self.line("}".into());
+    }
+
     pub(crate) fn uses(&mut self, i: Intrinsic) {
         if !self.used.contains(&i) {
             self.used.push(i);
@@ -201,7 +219,13 @@ impl<'a> Printer<'a> {
                 float(*x)
             }
             Expr::Bool(b) => b.to_string(),
-            Expr::Var(name) => self.c_name(name),
+            Expr::Var(name) => match self.kind(name) {
+                Kind::Wide(form) => {
+                    let base = self.c_name(name);
+                    self.decoded(form, &base)
+                }
+                _ => self.c_name(name),
+            },
             Expr::Neg(a) => format!("(-{})", self.expr(a)),
             // On an integer, `!` flips every bit.
             Expr::Not(a) => match self.ty(a) {
@@ -234,7 +258,7 @@ impl<'a> Printer<'a> {
             }
             Expr::Field(base, h) => {
                 let form = self.wide(base);
-                let base = self.expr(base);
+                let base = self.packed(base);
                 match (form, self.wgsl) {
                     (Some(form), true) => form.wgsl_part(&base, *h),
                     (Some(form), false) => form.part(&base, *h),
@@ -310,11 +334,50 @@ impl<'a> Printer<'a> {
     fn block(&mut self, stmts: &[Stmt]) {
         self.scope.push(HashMap::new());
         self.indent += 1;
-        for s in stmts {
-            self.stmt(s);
-        }
+        self.stmts(stmts);
         self.indent -= 1;
         self.scope.pop();
+    }
+
+    /// Prints `list`, decoding packed fours that later lines change.
+    pub(crate) fn stmts(&mut self, list: &[Stmt]) {
+        for (at, s) in list.iter().enumerate() {
+            match s {
+                Stmt::Let { name, init }
+                    if self.wide(init).is_some() && assigns(name, &list[at + 1..]) =>
+                {
+                    let zero = Expr::Call(Intrinsic::Zero4, Vec::new());
+                    self.stmt(&Stmt::Let {
+                        name: name.clone(),
+                        init: zero,
+                    });
+                    self.stmt(&Stmt::Assign {
+                        target: Expr::Var(name.clone()),
+                        op: None,
+                        value: init.clone(),
+                    });
+                }
+                _ => self.stmt(s),
+            }
+        }
+    }
+
+    /// A packed four as written, or any other expression.
+    fn packed(&mut self, e: &Expr) -> String {
+        match e {
+            Expr::Var(name) => self.c_name(name),
+            _ => self.expr(e),
+        }
+    }
+
+    /// The four parts of packed `base`, decoded into one value.
+    fn decoded(&mut self, form: &'static dyn Load, base: &str) -> String {
+        self.uses(Intrinsic::Make4);
+        let parts = ['x', 'y', 'z', 'w'].map(|f| match self.wgsl {
+            true => form.wgsl_part(base, f),
+            false => form.part(base, f),
+        });
+        format!("f_make4({})", parts.join(", "))
     }
 
     pub(crate) fn stmt(&mut self, s: &Stmt) {
@@ -327,29 +390,16 @@ impl<'a> Printer<'a> {
                 // The initializer reads names bound before this one.
                 let wide =
                     |form: &dyn Load, wgsl| if wgsl { form.wgsl_wide() } else { form.wide() };
-                let (ty, value, kind) = match (init, self.wide(init)) {
-                    // A zeroed four leaves the compiler to fill it.
-                    (Expr::Call(Intrinsic::Zero4, _), _) => {
-                        (self.ty_name(ty), None, Kind::Value(ty))
-                    }
-                    (_, Some(form)) => (
-                        wide(form, self.wgsl),
-                        Some(self.expr(init)),
-                        Kind::Wide(form),
-                    ),
-                    _ if ty == Ty::Bytes => (
-                        self.ty_name(ty),
-                        Some(self.expr(init)),
-                        Kind::Buffer(U8_FORM),
-                    ),
-                    _ => (self.ty_name(ty), Some(self.expr(init)), Kind::Value(ty)),
+                let (ty, kind) = match self.wide(init) {
+                    Some(form) => (wide(form, self.wgsl), Kind::Wide(form)),
+                    None if ty == Ty::Bytes => (self.ty_name(ty), Kind::Buffer(U8_FORM)),
+                    None => (self.ty_name(ty), Kind::Value(ty)),
                 };
+                let value = self.expr(init);
                 let name = self.declare(name, kind);
-                match (value, self.wgsl) {
-                    (Some(value), true) => self.line(format!("var {name}: {ty} = {value};")),
-                    (None, true) => self.line(format!("var {name}: {ty};")),
-                    (Some(value), false) => self.line(format!("{ty} {name} = {value};")),
-                    (None, false) => self.line(format!("{ty} {name};")),
+                match self.wgsl {
+                    true => self.line(format!("var {name}: {ty} = {value};")),
+                    false => self.line(format!("{ty} {name} = {value};")),
                 }
             }
             Stmt::Array { name, ty, len } => {
@@ -443,24 +493,16 @@ impl<'a> Printer<'a> {
                     && let Expr::Var(name) = target
                     && matches!(self.kind(name), Kind::Value(Ty::F32x4))
                 {
-                    let (t, v) = (self.expr(target), self.expr(value));
-                    self.uses(Intrinsic::Make4);
-                    let fields = ['x', 'y', 'z', 'w'];
-                    let parts = fields.map(|f| match self.wgsl {
-                        true => form.wgsl_part("w__", f),
-                        false => form.part("w__", f),
-                    });
-                    let [p0, p1, p2, p3] = parts;
-                    if self.wgsl {
-                        let ty = form.wgsl_wide();
-                        self.line(format!(
-                            "{{ let w__: {ty} = {v}; {t} = f_make4({p0}, {p1}, {p2}, {p3}); }}"
-                        ));
-                    } else {
-                        let ty = form.wide();
-                        self.line(format!(
-                            "{{ {ty} w__ = {v}; {t} = f_make4({p0}, {p1}, {p2}, {p3}); }}"
-                        ));
+                    let (t, v) = (self.expr(target), self.packed(value));
+                    let four = self.decoded(form, "w__");
+                    match self.wgsl {
+                        true => self.line(format!(
+                            "{{ let w__: {} = {v}; {t} = {four}; }}",
+                            form.wgsl_wide()
+                        )),
+                        false => {
+                            self.line(format!("{{ {} w__ = {v}; {t} = {four}; }}", form.wide()))
+                        }
                     }
                     return;
                 }
@@ -527,17 +569,10 @@ impl<'a> Printer<'a> {
                 self.lane = true;
                 let (tm, tn) = (format!("({rows}) / TILE_M"), format!("({cols}) / TILE_N"));
                 self.line(format!("tile_acc {name}_t[{tm}][{tn}];"));
+                self.line("#ifndef TILE_DIRECT".into());
                 self.line(format!("float {name}[{tm}][{tn}][TILE_COUNT];"));
-                self.line("#pragma unroll".into());
-                self.line(format!("for (u32 i = 0; i < {tm}; i++) {{"));
-                self.line("    #pragma unroll".into());
-                self.line(format!("    for (u32 j = 0; j < {tn}; j++) {{"));
-                self.line("        #pragma unroll".into());
-                self.line("        for (u32 e = 0; e < TILE_COUNT; e++) {".into());
-                self.line(format!("            {name}[i][j][e] = 0.0f;"));
-                self.line("        }".into());
-                self.line("    }".into());
-                self.line("}".into());
+                self.line("#endif".into());
+                self.zero_tiles(name, &tm, &tn);
                 self.bind(name, Kind::Tiles(*rows, *cols));
             }
             Stmt::TileHeld { name, rows, depth } => {
@@ -600,6 +635,7 @@ impl<'a> Printer<'a> {
                 let a = format!("({} + {})", self.expr(a), self.expr(a_at));
                 let b = format!("({} + {})", self.expr(b), self.expr(b_at));
                 let stride = self.expr(stride);
+                self.line("#ifndef TILE_DIRECT".into());
                 self.line("#pragma unroll".into());
                 self.line(format!("for (u32 i = 0; i < {tm}; i++) {{"));
                 self.line("    #pragma unroll".into());
@@ -607,6 +643,7 @@ impl<'a> Printer<'a> {
                 self.line(format!("        TILE_ZERO({acc}_t[i][j]);"));
                 self.line("    }".into());
                 self.line("}".into());
+                self.line("#endif".into());
                 if *parts > 0 {
                     let apart = self.expr(apart);
                     self.parts(acc, [&a, &b, &stride, &apart], (&tm, &tn), *parts, *depth);
@@ -642,6 +679,7 @@ impl<'a> Printer<'a> {
                     self.line("}".into());
                 }
                 // The unit's sums truncate, so blocks add up in floats.
+                self.line("#ifndef TILE_DIRECT".into());
                 self.line("#pragma unroll".into());
                 self.line(format!("for (u32 i = 0; i < {tm}; i++) {{"));
                 self.line("    #pragma unroll".into());
@@ -654,6 +692,7 @@ impl<'a> Printer<'a> {
                 self.line("        }".into());
                 self.line("    }".into());
                 self.line("}".into());
+                self.line("#endif".into());
             }
             Stmt::TileEach { acc, body } => {
                 let Kind::Tiles(rows, cols) = self.kind(acc) else {
@@ -668,7 +707,11 @@ impl<'a> Printer<'a> {
                 self.line("        for (u32 e = 0; e < TILE_COUNT; e++) {".into());
                 self.line("            u32 r = i * TILE_M + TILE_ROW(e);".into());
                 self.line("            u32 c = j * TILE_N + TILE_COL(e);".into());
+                self.line("#ifdef TILE_DIRECT".into());
+                self.line(format!("            float v = TILE_VAL({acc}_t[i][j], e);"));
+                self.line("#else".into());
                 self.line(format!("            float v = {acc}[i][j][e];"));
+                self.line("#endif".into());
                 self.scope.push(HashMap::new());
                 for (name, ty) in [("r", Ty::U32), ("c", Ty::U32), ("v", Ty::F32)] {
                     self.bind(name, Kind::Value(ty));
@@ -685,16 +728,8 @@ impl<'a> Printer<'a> {
                 let Kind::Tiles(rows, cols) = self.kind(acc) else {
                     panic!("`{acc}` is not a tile block");
                 };
-                self.line("#pragma unroll".into());
-                self.line(format!("for (u32 i = 0; i < ({rows}) / TILE_M; i++) {{"));
-                self.line(format!(
-                    "    for (u32 j = 0; j < ({cols}) / TILE_N; j++) {{"
-                ));
-                self.line("        for (u32 e = 0; e < TILE_COUNT; e++) {".into());
-                self.line(format!("            {acc}[i][j][e] = 0.0f;"));
-                self.line("        }".into());
-                self.line("    }".into());
-                self.line("}".into());
+                let (tm, tn) = (format!("({rows}) / TILE_M"), format!("({cols}) / TILE_N"));
+                self.zero_tiles(acc, &tm, &tn);
             }
             Stmt::TileScale { acc, by } => {
                 let Kind::Tiles(rows, cols) = self.kind(acc) else {
@@ -711,7 +746,11 @@ impl<'a> Printer<'a> {
                 ));
                 self.line("        for (u32 e = 0; e < TILE_COUNT; e++) {".into());
                 self.line("            u32 r = i * TILE_M + TILE_ROW(e);".into());
+                self.line("#ifdef TILE_DIRECT".into());
+                self.line(format!("            TILE_SCALE({acc}_t[i][j], e, {by});"));
+                self.line("#else".into());
                 self.line(format!("            {acc}[i][j][e] *= {by};"));
+                self.line("#endif".into());
                 self.line("        }".into());
                 self.line("    }".into());
                 self.line("}".into());
@@ -730,6 +769,26 @@ impl<'a> Printer<'a> {
             }
         }
     }
+}
+
+/// Whether a line in `rest` assigns `name` or a part.
+fn assigns(name: &str, rest: &[Stmt]) -> bool {
+    let named = |e: &Expr| matches!(e, Expr::Var(n) if n == name);
+    for s in rest {
+        let hit = match s {
+            Stmt::Assign { target, .. } => match target {
+                Expr::Field(base, _) => named(base),
+                other => named(other),
+            },
+            Stmt::For { body, .. } | Stmt::TileEach { body, .. } => assigns(name, body),
+            Stmt::If { then, els, .. } => assigns(name, then) || assigns(name, els),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `s` uses the matrix unit.

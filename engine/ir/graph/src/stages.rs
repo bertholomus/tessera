@@ -13,6 +13,8 @@ pub enum Takes {
     RowWeight,
     /// Integer positions that lead the rows.
     Positions,
+    /// Integer coordinates per position, with a trailing axis count.
+    Axes,
     /// A `u32` mask word per 32 entries, then edits.
     Bits,
 }
@@ -37,6 +39,8 @@ pub enum Place {
     Scatter,
     /// Each rank's own rows become replicated.
     Join,
+    /// Replicated rows become each rank's own rows.
+    Own,
 }
 
 /// A check on a stage's parameters.
@@ -143,6 +147,18 @@ macro_rules! stages {
                 check: Finite(eps, "norm epsilon"),
                 pin: Norm,
             }
+            /// Shrinks a row whose length is past `threshold`.
+            L2Clip { threshold: f32 = 1.0, eps: f32 = 1e-6 } as l2_clip => "l2_clip" {
+                whole: true,
+                reduces: true,
+                check: Positive(threshold, "l2 clip threshold"),
+                pin: Norm,
+            }
+            /// Scales rows by `1 + alpha * ln(max(1, (position + 1) / floor))`.
+            LogScale { floor: f32 = 8192.0, alpha: f32 = 0.1 } as log_scale => "log_scale" {
+                operand: Positions,
+                check: Positive(floor, "log scale floor"),
+            }
             /// The scaled Walsh-Hadamard transform of each `block` of the row.
             Hadamard { block: u32 = 4 } as hadamard => "hadamard" {
                 check: PowerOfTwo(block),
@@ -165,6 +181,18 @@ macro_rules! stages {
                 check: Positive(theta, "rope base"),
                 blocks: 2,
             }
+            /// Multi-axis rotary positions. Operand holds coordinates per position.
+            Mrope {
+                theta: f32 = 10000.0,
+                /// Pairs per axis, zero-padded to three axes.
+                sections: [u32; 3] = [2, 2, 0],
+                /// Interleaved uses global frequencies. Contiguous resets per axis.
+                interleaved: bool = false,
+            } => "rope" {
+                operand: Axes,
+                check: Positive(theta, "mrope base"),
+                blocks: 2,
+            }
             Act(a: Act = Act::Silu) as act => Map { place: Nonlinear(a.keeps_zero()) }
             /// Sine of each element. Fold it away before lowering.
             Sin as sin => Fold { place: Replicated }
@@ -178,6 +206,8 @@ macro_rules! stages {
             ReduceScatter => Crossing { reduces: true, place: Scatter }
             /// Joins each rank's own rows, in rank order.
             GatherRows => Crossing { reduces: true, place: Join }
+            /// Keeps each rank's own rows without communication.
+            OwnRows => Crossing { place: Own }
             /// Entries past the position in the argument become -inf.
             Causal as causal => "causal" { operand: Positions, whole: true }
             /// Masks entries to -inf, then applies packed edits.

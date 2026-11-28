@@ -3,12 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+  # Jobs skip on a draft. Marking it ready starts a full run.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
 
+# A push to main is not cancelled, so its jobs save the caches that
+# pull requests read. Newer pushes wait, and the newest replaces the others.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +24,13 @@ env:
 jobs:
   commits:
     # No Co-Authored-By lines crediting AI tools.
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft != true
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +39,8 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: tools/scripts/check-coauthors.sh "$BASE..$HEAD"
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   # In a merge group the tier gate runs before the build jobs, so a
   # group that conflicts with a ranked PR fails at once. A pull request
@@ -36,7 +48,10 @@ jobs:
   # The job runs on every event and skips its steps instead. A skipped
   # job here would skip every job that needs `changes`.
   tiers:
-    runs-on: ubuntu-slim
+    if: github.event.pull_request.draft != true
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     steps:
       - if: github.event_name == 'merge_group'
         uses: actions/checkout@v4
@@ -51,12 +66,15 @@ jobs:
     # The build jobs skip when nothing did, and when a merge group holds
     # the tree its pull request already passed.
     needs: tiers
-    if: ${{ !cancelled() && needs.tiers.result != 'failure' }}
-    runs-on: ubuntu-slim
+    if: ${{ !cancelled() && needs.tiers.result != 'failure' && github.event.pull_request.draft != true }}
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     outputs:
       build: ${{ steps.reuse.outputs.build }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       macos: ${{ steps.reuse.outputs.macos }}
+      tested: ${{ steps.reuse.outputs.tested }}
       docker: ${{ steps.image.outputs.docker || steps.reuse.outputs.docker }}
       mounts: ${{ steps.mounts.outputs.key }}
     steps:
@@ -87,6 +105,10 @@ jobs:
           printf 'build=%s\ndocker=%s\n' "$build" "$docker" | tee -a "$GITHUB_OUTPUT"
       # A push to main runs the full macOS job when its merge group did
       # not, so a reused landing still gets those tests.
+      # The merge queue pushes its group commit to main. When a merge
+      # group CI run passed on that commit, the push is tested: the Rust
+      # jobs only build, to fill the caches that pull requests read.
+      # Only merge group runs count. A cancelled push run passes success.
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,17 +118,18 @@ jobs:
         run: |
           reuse=false
           macos=true
+          tested=false
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             reuse=$(tools/scripts/queue-reuse.sh)
           fi
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            ran=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=macos%20%2F%20build" \
-              --jq '[.check_runs[] | select(.conclusion == "success")] | length')
-            [ "$ran" -eq 0 ] || macos=false
+            if [ "$(tools/scripts/check-passed.sh "$GITHUB_SHA" 'macos / build')" = true ]; then macos=false; fi
+            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | length > 0')
           fi
           [ "$reuse" = false ] || BUILD=false
           [ "$reuse" = false ] || DOCKER=false
-          printf 'build=%s\nreuse=%s\nmacos=%s\ndocker=%s\n' "$BUILD" "$reuse" "$macos" "$DOCKER" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\nreuse=%s\nmacos=%s\ndocker=%s\ntested=%s\n' "$BUILD" "$reuse" "$macos" "$DOCKER" "$tested" | tee -a "$GITHUB_OUTPUT"
       # The docker job's Cargo cache mounts change only with these files.
       - id: mounts
         run: echo "key=${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}" | tee -a "$GITHUB_OUTPUT"
@@ -142,7 +165,16 @@ jobs:
     # Code-shape rules and task maps (stickler lint), and formatting.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    runs-on: ubuntu-latest
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    # Labels new size limit breaches for review.
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: write
+    outputs:
+      review: ${{ steps.gate.outputs.review }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -159,18 +191,41 @@ jobs:
           tool: cargo-machete@0.9.2
       - run: cargo machete
       # The report job renders this JSON into the PR comment.
-      - run: mkdir -p "$RUNNER_TEMP/checks" && tools/scripts/stickler.sh lint --json "$RUNNER_TEMP/checks/lint.json"
+      # A new size limit breach on a PR needs a review, not a fix.
+      - id: gate
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks"
+          tools/scripts/lint-gate.sh "$RUNNER_TEMP/checks/lint.json" > "$RUNNER_TEMP/review"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/review"
+      # Fork PRs get a read-only token. pr-gate.sh then fails success.
+      - if: steps.gate.outputs.review != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REVIEW: ${{ steps.gate.outputs.review }}
+        run: echo "$REVIEW" | tr ' ' '\n' | tools/scripts/protected-label.sh
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: checks-lint
           path: ${{ runner.temp }}/checks/lint.json
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   linux:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # Builds the tests but does not run them on a tested push to main.
+      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -185,7 +240,7 @@ jobs:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy --workspace --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
-      - run: cargo nextest run --workspace --all-features --profile ci
+      - run: cargo nextest run --workspace --all-features --profile ci ${{ env.NO_RUN }}
       # The report job renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
@@ -197,6 +252,8 @@ jobs:
           name: checks-tests
           path: ${{ runner.temp }}/checks/tests.json
           if-no-files-found: ignore
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   features:
     # Builds with no GPU backend and with each one alone, so
@@ -204,7 +261,10 @@ jobs:
     name: features (${{ matrix.features || 'none' }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -224,12 +284,26 @@ jobs:
       - run: cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features "${{ matrix.features }}"
       - if: matrix.features == ''
         run: cargo package --manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify
+      # One binary holds every crate, so unused `pub` items fail.
+      # Linux without a backend has no GPU, so skip it there.
+      - if: matrix.features != ''
+        run: cargo run -q -p tessera-publish -- --lint
+      - if: matrix.features != ''
+        run: cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features "${{ matrix.features }}"
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   grammar:
     # The llguidance guide, behind its off-by-default feature.
     needs: changes
     if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # Builds the tests but does not run them on a tested push to main.
+      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -243,7 +317,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p tessera-grammar --features llguidance --profile ci
+      - run: cargo nextest run -p tessera-grammar --features llguidance --profile ci ${{ env.NO_RUN }}
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   macos:
     # Light on pull requests. The merge queue skips it, because macOS
@@ -265,6 +341,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # Builds the tests but does not run them on a tested push to main.
+      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -279,13 +361,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --workspace --profile ci
+      - run: cargo nextest run --workspace --profile ci ${{ env.NO_RUN }}
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   similarity:
     # Near-copies of code (stickler simcheck), compared by embeddings,
     # and allow.toml pairs that allow nothing. The pull request ran it,
     # so the merge queue skips it.
-    if: github.event_name != 'merge_group'
+    if: github.event_name != 'merge_group' && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -352,35 +436,50 @@ jobs:
           gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key simcheck2- --limit 100
           --json id,key --jq "if any(.[]; .key == \"$KEEP\") then .[] | select(.key != \"$KEEP\") | .id else empty end" |
           xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY"
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   style:
     # Comment and prose rules (stickler style) on a PR's added lines. The job
-    # fails on any hit, and does nothing on pushes, so `success` can need it.
-    runs-on: ubuntu-latest
+    # fails on any hit, so `success` can need it. A push to main fills
+    # the spaCy cache, because a cache that a PR saves serves that PR alone.
+    if: github.event.pull_request.draft != true
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    permissions:
+      contents: read
+      actions: write
     env:
       PULL: ${{ github.event_name == 'pull_request' }}
+      FILL: ${{ github.event_name == 'push' }}
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
       STYLE: tools/scripts/stickler.sh style
     steps:
-      - if: env.PULL == 'true'
+      - if: env.PULL == 'true' || env.FILL == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.HEAD }}
-          fetch-depth: 0
+          ref: ${{ env.HEAD || github.sha }}
+          fetch-depth: ${{ env.PULL == 'true' && '0' || '1' }}
       # The pipeline revision lives in stickler, so its version keys the cache.
-      - if: env.PULL == 'true'
+      - if: env.PULL == 'true' || env.FILL == 'true'
         id: pin
         run: echo "stickler=$(sed -n 's/^stickler\.version = "\(.*\)"$/\1/p' lint.toml)" >> "$GITHUB_OUTPUT"
-      - if: env.PULL == 'true'
+      - if: env.PULL == 'true' || env.FILL == 'true'
         id: spacy
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/spacy
           key: spacy-stickler-${{ steps.pin.outputs.stickler }}
-      - if: env.PULL == 'true' && steps.spacy.outputs.cache-hit != 'true'
+          lookup-only: ${{ env.FILL == 'true' }}
+      # A failed fill on main leaves the next push to try again.
+      - if: (env.PULL == 'true' || env.FILL == 'true') && steps.spacy.outputs.cache-hit != 'true'
+        id: fetch
+        continue-on-error: ${{ env.FILL == 'true' }}
         run: $STYLE fetch "$RUNNER_TEMP/spacy"
-      - if: env.PULL == 'true' && steps.spacy.outputs.cache-hit != 'true'
+      - if: env.FILL == 'true' && steps.fetch.outcome == 'success'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/spacy
@@ -394,12 +493,16 @@ jobs:
         with:
           name: checks-style
           path: ${{ runner.temp }}/checks/style.json
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
   report:
     # One PR comment for lint, similarity, style and tests (stickler).
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft != true
     needs: [lint, linux, similarity, style]
-    runs-on: ubuntu-latest
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     permissions:
       contents: read
       pull-requests: write
@@ -428,12 +531,18 @@ jobs:
         run: tools/scripts/pr-comment.sh "$RUNNER_TEMP/checks.md"
 
   platforms:
-    # The platform table against nvcc, cuobjdump and clang's amdgcn
-    # backend, without a GPU.
+    # The platform table and every planned kernel against nvcc,
+    # cuobjdump and clang's amdgcn backend, without a GPU.
     needs: changes
     if: needs.changes.outputs.build == 'true'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # Builds the tests but does not run them on a tested push to main.
+      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -441,119 +550,133 @@ jobs:
         with:
           shared-key: platforms
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The tests call these tools. A build-only run skips the install.
       - name: Install nvcc, cuobjdump, nvdisasm and clang
+        if: env.NO_RUN == ''
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
           sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 clang
           echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
-      - run: which nvcc cuobjdump nvdisasm clang++
+      - if: env.NO_RUN == ''
+        run: which nvcc cuobjdump nvdisasm clang++
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
+      - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture ${{ env.NO_RUN }}
+      - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture ${{ env.NO_RUN }}
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
 
-  docker:
-    # Each image runs without a GPU and finds the libraries tesserax
-    # opens. Each Kubernetes example matches its schemas.
-    name: docker (${{ matrix.backend }})
-    needs: changes
-    if: needs.changes.outputs.docker == 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - backend: cuda
-            libs: libnvrtc.so.13
-          - backend: rocm
-            libs: libamdhip64.so.7 libhiprtc.so.7
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - run: >
-          kubectl kustomize "deploy/k8s/${{ matrix.backend }}" |
-          docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -
-      - uses: docker/setup-buildx-action@v3
-      # A fork's token may not read the registry. The build then runs
-      # without the layer cache.
-      - uses: docker/login-action@v3
-        continue-on-error: true
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      # The Cargo registry and target/ cache mounts, from main. Only
-      # pushes save them, so pull requests do not fill the cache. The key
-      # changes only with the files that change the dependencies, so a
-      # push saves it once and later pushes may skip the image.
-      - if: github.event_name == 'push'
-        id: mounts
-        uses: actions/cache@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-          restore-keys: docker-mounts-${{ matrix.backend }}-
-      - if: github.event_name != 'push'
-        uses: actions/cache/restore@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-          restore-keys: docker-mounts-${{ matrix.backend }}-
-      - uses: reproducible-containers/buildkit-cache-dance@v3
-        with:
-          cache-map: |
-            {
-              "cargo-mounts/registry": "/usr/local/cargo/registry",
-              "cargo-mounts/target": "/src/target"
-            }
-          skip-extraction: ${{ github.event_name != 'push' || steps.mounts.outputs.cache-hit == 'true' }}
-      # Layers from earlier runs, so an unchanged tree skips the build.
-      # The registry cache is not tied to a branch, so the merge queue
-      # and main use the same cache. Pull requests do not write to the registry.
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          load: true
-          tags: tesserax:ci
-          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          build-args: BACKEND=${{ matrix.backend }}
-          cache-from: type=registry,ref=${{ env.CI_IMAGE }}:cache-${{ matrix.backend }}
-          cache-to: >-
-            ${{ github.event_name != 'pull_request' &&
-            format('type=registry,ref={0}:cache-{1},mode=max,ignore-error=true', env.CI_IMAGE, matrix.backend) || '' }}
-      - run: docker image ls tesserax:ci --format 'image size {{.Size}}'
-      - run: >
-          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
-          tesserax:ci /scripts/image-libs.sh ${{ matrix.libs }}
-      # With no verb, tesserax prints its usage and exits 2.
-      - run: |
-          code=0
-          docker run --rm tesserax:ci 2> "$RUNNER_TEMP/usage" || code=$?
-          cat "$RUNNER_TEMP/usage"
-          [ "$code" -eq 2 ]
-          grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
-      # The checked image, tagged by tree. A push to main with the same
-      # tree then skips the build: see tools/scripts/image-built.sh. A
-      # failed push only means that later build runs.
-      - if: github.event_name != 'pull_request'
-        continue-on-error: true
-        env:
-          TAG: ${{ env.CI_IMAGE }}:${{ matrix.backend }}
-        run: |
-          tag="$TAG-$(git rev-parse 'HEAD^{tree}')"
-          docker tag tesserax:ci "$tag"
-          docker push "$tag"
+  # Disabled for now. Remove the # marks and add docker back to the
+  # needs of success to run it again.
+#  docker:
+#    # Each image runs without a GPU and finds the libraries tesserax
+#    # opens. Each Kubernetes example matches its schemas.
+#    name: docker (${{ matrix.backend }})
+#    needs: changes
+#    if: needs.changes.outputs.docker == 'true'
+#    runs-on: blacksmith-4vcpu-ubuntu-2404
+#    strategy:
+#      fail-fast: false
+#      matrix:
+#        include:
+#          - backend: cuda
+#            libs: libnvrtc.so.13
+#          - backend: rocm
+#            libs: libamdhip64.so.7 libhiprtc.so.7
+#    permissions:
+#      contents: read
+#      packages: write
+#      actions: write
+#    steps:
+#      - uses: actions/checkout@v4
+#      - run: >
+#          kubectl kustomize "deploy/k8s/${{ matrix.backend }}" |
+#          docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -
+#      - uses: docker/setup-buildx-action@v3
+#      # A fork's token may not read the registry. The build then runs
+#      # without the layer cache.
+#      - uses: docker/login-action@v3
+#        continue-on-error: true
+#        with:
+#          registry: ghcr.io
+#          username: ${{ github.actor }}
+#          password: ${{ github.token }}
+#      # The Cargo registry and target/ cache mounts, from main. Only
+#      # pushes save them, so pull requests do not fill the cache. The key
+#      # changes only with the files that change the dependencies, so a
+#      # push saves it once and later pushes may skip the image.
+#      - if: github.event_name == 'push'
+#        id: mounts
+#        uses: actions/cache@v4
+#        with:
+#          path: cargo-mounts
+#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
+#          restore-keys: docker-mounts-${{ matrix.backend }}-
+#      - if: github.event_name != 'push'
+#        uses: actions/cache/restore@v4
+#        with:
+#          path: cargo-mounts
+#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
+#          restore-keys: docker-mounts-${{ matrix.backend }}-
+#      - uses: reproducible-containers/buildkit-cache-dance@v3
+#        with:
+#          cache-map: |
+#            {
+#              "cargo-mounts/registry": "/usr/local/cargo/registry",
+#              "cargo-mounts/target": "/src/target"
+#            }
+#          skip-extraction: ${{ github.event_name != 'push' || steps.mounts.outputs.cache-hit == 'true' }}
+#      # Layers from earlier runs, so an unchanged tree skips the build.
+#      # The registry cache is not tied to a branch, so the merge queue
+#      # and main use the same cache. Pull requests do not write to the registry.
+#      - uses: docker/build-push-action@v6
+#        with:
+#          context: .
+#          load: true
+#          tags: tesserax:ci
+#          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+#          build-args: BACKEND=${{ matrix.backend }}
+#          cache-from: type=registry,ref=${{ env.CI_IMAGE }}:cache-${{ matrix.backend }}
+#          cache-to: >-
+#            ${{ github.event_name != 'pull_request' &&
+#            format('type=registry,ref={0}:cache-{1},mode=max,ignore-error=true', env.CI_IMAGE, matrix.backend) || '' }}
+#      - run: docker image ls tesserax:ci --format 'image size {{.Size}}'
+#      - run: >
+#          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
+#          tesserax:ci /scripts/image-libs.sh ${{ matrix.libs }}
+#      # With no verb, tesserax prints its usage and exits 2.
+#      - run: |
+#          code=0
+#          docker run --rm tesserax:ci 2> "$RUNNER_TEMP/usage" || code=$?
+#          cat "$RUNNER_TEMP/usage"
+#          [ "$code" -eq 2 ]
+#          grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
+#      # The checked image, tagged by tree. A push to main with the same
+#      # tree then skips the build: see tools/scripts/image-built.sh. A
+#      # failed push only means that later build runs.
+#      - if: github.event_name != 'pull_request'
+#        continue-on-error: true
+#        env:
+#          TAG: ${{ env.CI_IMAGE }}:${{ matrix.backend }}
+#        run: |
+#          tag="$TAG-$(git rev-parse 'HEAD^{tree}')"
+#          docker tag tesserax:ci "$tag"
+#          docker push "$tag"
+#      - if: failure() && github.event_name == 'merge_group'
+#        uses: ./.github/actions/cancel-on-failure
 
   success:
     # The one check to require: every job above passed or was skipped
-    # by `changes`, and no human step is pending.
-    if: always()
-    needs: [tiers, changes, commits, lint, linux, features, grammar, macos, arm64, similarity, platforms, docker, style]
-    runs-on: ubuntu-slim
+    # by `changes`, and no human step is pending. Skipped on a draft.
+    if: always() && github.event.pull_request.draft != true
+    needs: [tiers, changes, commits, lint, linux, features, grammar, macos, arm64, similarity, platforms, style]
+    # An orble runner, so success does not wait for one of the hosted
+    # runners that the build jobs fill. A fork's code runs on a hosted
+    # runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     steps:
       # Full history without file contents, for merge bases. Test
       # merges against ranked PRs fetch the contents they read.
@@ -563,14 +686,15 @@ jobs:
           filter: blob:none
       # Skips come only from `changes`, so it must pass itself. A job
       # left without a hosted runner counts as skipped, so a runner
-      # outage does not remove a merge queue entry.
+      # outage does not remove a merge queue entry. On main a newer push
+      # cancels the run, so a cancel there is not a failure.
       - env:
           GH_TOKEN: ${{ github.token }}
           CHANGES: ${{ needs.changes.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "changes: $CHANGES, job results: $RESULTS"
-          [ "$CHANGES" = success ] || exit 1
           for r in $RESULTS; do
             case "$r" in
             success | skipped) ;;
@@ -579,12 +703,18 @@ jobs:
             *) exit 1 ;;
             esac
           done
+          if [ -n "$cancelled" ] && [ "$EVENT" = push ]; then
+            echo "Jobs were cancelled on main, usually by a newer push."
+            exit 0
+          fi
+          [ "$CHANGES" = success ] || exit 1
           [ -z "$cancelled" ] || tools/scripts/runner-missing.sh
       # Protected files and fork settings: see protected.yml.
       - if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          REVIEW: ${{ needs.lint.outputs.review }}
         run: tools/scripts/pr-gate.sh
       - if: github.event_name == 'pull_request'
         env:

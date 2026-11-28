@@ -1,5 +1,6 @@
 //! Text generation, batched over slots and ranks.
 
+use super::intake::{Arrival, Feed, Wake};
 use super::{Entry, Flag, Load, Pick};
 use crate::ranks::Links;
 use crate::start::Options;
@@ -163,7 +164,7 @@ pub(super) fn dtyped(options: &Options, mut recipe: Recipe) -> Recipe {
 }
 
 /// The lowering choices, with the model's pins by default.
-pub(super) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
+pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
     let mut recipe = options.lower.clone().unwrap_or_default();
     let base = pins.unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
     if recipe.pins == Pins::default() {
@@ -184,6 +185,7 @@ pub(super) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         for (site, form) in over.sites {
             recipe.pins = recipe.pins.site(site, form);
         }
+        recipe.pins.spots.extend(over.spots);
     }
     recipe.pins = kv_pin(options, recipe.pins);
     if let Some(tokens) = options.kv_cache_tokens {
@@ -224,6 +226,32 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     rows
 }
 
+/// Propagates warm errors during offline checks, else warns.
+fn warm_bucket(
+    checking: bool,
+    show: bool,
+    phase: &str,
+    rows: usize,
+    context: usize,
+    res: Result<(), tessera_engine::Error>,
+) -> Result<(), String> {
+    let Err(e) = res else {
+        return Ok(());
+    };
+    if checking {
+        return Err(format!(
+            "offline warm failed (phase={phase}, rows={rows}, context={context}): {e}"
+        ));
+    }
+    if show {
+        match phase {
+            "prefill" => eprintln!("warning: prefill warm failed: {e}"),
+            _ => eprintln!("warning: decode warm ({rows}) failed: {e}"),
+        }
+    }
+    Ok(())
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -231,6 +259,7 @@ pub(super) fn check_lowering(
     extra_rows: Option<usize>,
 ) -> Result<(), String> {
     let show = !o.ranks.follows();
+    let checking = tessera_engine::check::active();
     let chunk = engine.chunk(o.max_batch_rows);
     if show {
         let mut fell = false;
@@ -240,6 +269,11 @@ pub(super) fn check_lowering(
                 if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
                     eprintln!("{text}");
                 }
+            }
+            Err(e) if checking => {
+                return Err(format!(
+                    "offline lowering failed (phase=decode, rows=1, context=1): {e}"
+                ));
             }
             Err(e) => eprintln!("warning: lowering report failed: {e}"),
         }
@@ -259,6 +293,11 @@ pub(super) fn check_lowering(
                     eprintln!("{text}");
                 }
             }
+            Err(e) if checking => {
+                return Err(format!(
+                    "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
+                ));
+            }
             Err(e) => eprintln!("warning: prefill lowering report failed: {e}"),
         }
         if fell && !o.allow_failed_lowering {
@@ -267,17 +306,40 @@ pub(super) fn check_lowering(
             );
         }
     }
-    if chunk > 1
-        && let Err(e) = engine.warm(chunk, true)
-        && show
-    {
-        eprintln!("warning: prefill warm failed: {e}");
+    if chunk > 1 {
+        warm_bucket(
+            checking,
+            show,
+            "prefill",
+            chunk,
+            chunk,
+            engine.warm(chunk, true),
+        )?;
     }
     for rows in warm_rows(o.slots, extra_rows) {
-        if let Err(e) = engine.warm(rows, false)
-            && show
-        {
-            eprintln!("warning: decode warm ({rows}) failed: {e}");
+        warm_bucket(checking, show, "decode", rows, 1, engine.warm(rows, false))?;
+    }
+    if checking {
+        let deep = engine.context().min(chunk.saturating_mul(2).max(4096));
+        if deep > chunk {
+            warm_bucket(
+                true,
+                show,
+                "prefill",
+                chunk,
+                deep,
+                engine.warm_at(chunk, true, deep),
+            )?;
+            for rows in warm_rows(o.slots, extra_rows) {
+                warm_bucket(
+                    true,
+                    show,
+                    "decode",
+                    rows,
+                    deep,
+                    engine.warm_at(rows, false, deep),
+                )?;
+            }
         }
     }
     Ok(())
@@ -299,8 +361,17 @@ pub(super) fn guides(
     }
 }
 
+/// Notifies `Wake` when dropped so closing the queue wakes `pull`.
+struct WakeGuard(Wake);
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
 /// Fills the slot with `generate`. Returns the job queue.
-pub(super) fn queue(load: &Load, generate: Generate, score: bool) -> mpsc::Receiver<Job> {
+pub(super) fn queue(load: &Load, generate: Generate, score: bool) -> Feed<Job> {
     seated(load, generate, score, None)
 }
 
@@ -310,10 +381,29 @@ fn seated(
     generate: Generate,
     score: bool,
     seat: Option<Asker>,
-) -> mpsc::Receiver<Job> {
+) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
-    let sent = seat.map(|s| Box::new(move || s.asked()) as Box<dyn Fn() + Send + Sync>);
+    let (sent, feed) = match seat {
+        Some(s) => {
+            if let Some(asks) = &load.asks {
+                let nudge = s.clone();
+                asks.on_empty(move || nudge.nudge());
+            }
+            let sent = Some(Box::new(move || s.asked()) as Box<dyn Fn() + Send + Sync>);
+            (sent, Feed::new(jobs, Box::new(Arrival::default())))
+        }
+        None => {
+            let wake = Wake::default();
+            if let Some(asks) = &load.asks {
+                let flush = wake.clone();
+                asks.on_empty(move || flush.notify());
+            }
+            let guard = WakeGuard(wake.clone());
+            let sent = Some(Box::new(move || guard.0.notify()) as Box<dyn Fn() + Send + Sync>);
+            (sent, Feed::with_wake(jobs, Box::new(Arrival::default()), wake))
+        }
+    };
     let queued = Arc::new(Queued {
         generate: generate.clone(),
         jobs: Mutex::new(queue),
@@ -324,7 +414,7 @@ fn seated(
         m.generator = Some(queued.clone());
         m.score = score.then_some(queued as Arc<dyn Score>);
     });
-    jobs
+    feed
 }
 
 /// A model's graph and weights, kept for each reload.
@@ -373,15 +463,14 @@ impl Source<'_> {
 }
 
 /// Steps `batch` on its turns until the model must leave.
-fn serve(mut batch: Batch, jobs: &mpsc::Receiver<Job>, seat: &Seated) -> Result<Parked, String> {
+fn serve(mut batch: Batch, jobs: &mut Feed<Job>, seat: &Seated) -> Result<Parked, String> {
     loop {
         match seat.next() {
             Turn::Step { admit } => batch.admitting(admit),
-            Turn::Leave => return Ok(batch.park()),
+            Turn::Leave => return batch.park().map_err(|e| e.to_string()),
             Turn::Load => continue,
         }
-        // Takes every job that has arrived.
-        for (request, sink) in jobs.try_iter() {
+        for (request, sink) in jobs.ready(batch.busy()) {
             batch.submit(request, sink);
         }
         batch.step().map_err(|e| e.to_string())?;
@@ -445,7 +534,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         stop: loaded.stop,
         sampling: true,
     };
-    let jobs = seated(load, generate, scores, Some(seat.asker()));
+    let mut jobs = seated(load, generate, scores, Some(seat.asker()));
     let mut parked = Parked::default();
     loop {
         let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
@@ -455,7 +544,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if load.on("--reuse-prefix") || kv_on {
             batch.reuse();
         }
-        parked = serve(batch, &jobs, &seat)?;
+        parked = serve(batch, &mut jobs, &seat)?;
         drop(engine);
         seat.left();
         engine = source.enter(&seat, None, &Progress::default())?;

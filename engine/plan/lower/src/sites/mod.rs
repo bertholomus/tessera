@@ -2,6 +2,7 @@
 
 mod attend;
 mod chain;
+mod coded;
 mod gather;
 mod matmul;
 mod near;
@@ -10,6 +11,7 @@ mod top;
 
 pub use attend::{Attend, Delta};
 pub use chain::Chain;
+pub use coded::Coded;
 pub use gather::Gather;
 pub use matmul::{After, Finished, Matmul, Picked, Rotated};
 pub use near::Near;
@@ -29,7 +31,6 @@ pub trait Pattern: Sized {
 /// A traced region, met at its last output.
 #[derive(Clone, Debug)]
 pub struct Region {
-    pub kind: Composite,
     /// The values it reads, weights included, in first-read order.
     pub inputs: Vec<T>,
     /// Its outputs in the order the composite returns them.
@@ -92,8 +93,11 @@ impl Region {
             if node.term == Term::Stage(Step::AllReduce) {
                 sums.push(n);
             }
-            // Gathers stay with the engine.
-            if node.term == Term::Stage(Step::AllGather) {
+            // Gathers and row-ownership crossings stay with the engine.
+            if matches!(
+                node.term,
+                Term::Stage(Step::AllGather | Step::ReduceScatter | Step::GatherRows)
+            ) {
                 return None;
             }
             for a in &node.args {
@@ -126,7 +130,6 @@ impl Region {
         kept.sort_by_key(|k| k.index);
         let len = tree.elements(at);
         Some(Self {
-            kind: region.kind,
             inputs,
             outputs,
             len,

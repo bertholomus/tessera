@@ -59,6 +59,12 @@ impl Model {
 
     /// Adds an entry and returns its input ports as tensors.
     pub fn entry<const N: usize>(&self, kind: EntryKind, ports: [Port; N]) -> [Tensor; N] {
+        let outs = self.entry_many(kind, &ports);
+        outs.try_into().ok().expect("port count")
+    }
+
+    /// Adds an entry with a slice of input ports.
+    pub fn entry_many(&self, kind: EntryKind, ports: &[Port]) -> Vec<Tensor> {
         let entry = {
             let mut g = self.g.borrow_mut();
             g.entries.push(Entry {
@@ -68,10 +74,12 @@ impl Model {
             });
             g.entries.len() as u32 - 1
         };
-        std::array::from_fn(|i| {
-            let port = i as u32;
-            push(&self.g, Op::Input { entry, port }, &[])
-        })
+        (0..ports.len())
+            .map(|i| {
+                let port = i as u32;
+                push(&self.g, Op::Input { entry, port }, &[])
+            })
+            .collect()
     }
 
     pub fn embed(&self, ids: &Tensor, table: &Embed) -> Tensor {
@@ -106,22 +114,52 @@ impl Model {
         self.attend_with(mask, scale, qkv, keys, Some(sinks))
     }
 
+    /// Whole-sequence attention with optional sinks and relative bias.
+    pub fn attend_biased(
+        &self,
+        mask: Mask,
+        scale: f32,
+        qkv: [&Tensor; 3],
+        keys: Option<&Tensor>,
+        [sinks, rel_bias]: [Option<&Tensor>; 2],
+    ) -> Tensor {
+        self.attend_all(mask, scale, qkv, None, [keys, sinks, rel_bias])
+    }
+
     fn attend_with(
         &self,
         mask: Mask,
         scale: f32,
-        [q, k, v]: [&Tensor; 3],
+        qkv: [&Tensor; 3],
         keys: Option<&Tensor>,
         sinks: Option<&Tensor>,
+    ) -> Tensor {
+        self.attend_all(mask, scale, qkv, None, [keys, sinks, None])
+    }
+
+    fn attend_all(
+        &self,
+        mask: Mask,
+        scale: f32,
+        qkv: [&Tensor; 3],
+        by: Option<[&Tensor; 2]>,
+        [keys, sinks, rel_bias]: [Option<&Tensor>; 3],
     ) -> Tensor {
         let op = Op::Attend(Attend {
             mask,
             scale,
             picked: keys.is_some(),
-            ragged: false,
+            ragged: by.is_some(),
             sinks: sinks.is_some(),
+            rel_bias: rel_bias.is_some(),
         });
-        let args: Vec<&Tensor> = [q, k, v].into_iter().chain(keys).chain(sinks).collect();
+        let args: Vec<&Tensor> = qkv
+            .into_iter()
+            .chain(by.into_iter().flatten())
+            .chain(keys)
+            .chain(sinks)
+            .chain(rel_bias)
+            .collect();
         push(&self.g, op, &args)
     }
 
@@ -150,28 +188,48 @@ impl Model {
         self.attend_rows_with(mask, scale, qkv, by, keys, Some(sinks))
     }
 
+    /// Ragged attention with optional sinks and relative bias.
+    pub fn attend_rows_biased(
+        &self,
+        mask: Mask,
+        scale: f32,
+        qkv: [&Tensor; 3],
+        by: [&Tensor; 2],
+        keys: Option<&Tensor>,
+        [sinks, rel_bias]: [Option<&Tensor>; 2],
+    ) -> Tensor {
+        self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, rel_bias])
+    }
+
     fn attend_rows_with(
         &self,
         mask: Mask,
         scale: f32,
-        [q, k, v]: [&Tensor; 3],
-        [slots, positions]: [&Tensor; 2],
+        qkv: [&Tensor; 3],
+        by: [&Tensor; 2],
         keys: Option<&Tensor>,
         sinks: Option<&Tensor>,
     ) -> Tensor {
+        self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, None])
+    }
+
+    /// Packed variable-length attention over `[Rows, Heads, HeadDim]` and `bounds[Rows, 2]`.
+    pub fn attend_packed(
+        &self,
+        causal: bool,
+        scale: f32,
+        [q, k, v]: [&Tensor; 3],
+        bounds: &Tensor,
+    ) -> Tensor {
         let op = Op::Attend(Attend {
-            mask,
+            mask: Mask::Packed { causal },
             scale,
-            picked: keys.is_some(),
-            ragged: true,
-            sinks: sinks.is_some(),
+            picked: false,
+            ragged: false,
+            sinks: false,
+            rel_bias: false,
         });
-        let args: Vec<&Tensor> = [q, k, v, slots, positions]
-            .into_iter()
-            .chain(keys)
-            .chain(sinks)
-            .collect();
-        push(&self.g, op, &args)
+        push(&self.g, op, &[q, k, v, bounds])
     }
 
     /// The gated delta rule, with log decays and write rates.

@@ -2,14 +2,17 @@
 
 use crate::abi::{Shape, Source};
 use crate::cost::Device;
-use crate::form::F32_FORM;
-use crate::kernels::{AllGather, AllReduce, Narrow, Scatter, Widen, moved};
+use crate::form::{F32_FORM, in_scope};
+use crate::kernels::{
+    AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen, moved,
+};
 use crate::plan::{Slot, Step};
 use crate::rule::{Draft, Read, Rule, ways};
+use crate::select::Home;
 use crate::tree::{T, Term, Tree};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tessera_graph::{Op, Stage};
+use tessera_graph::{Op, PathSeg, Stage};
 use tessera_platform::limits::{GRID_ACROSS, GRID_DOWN};
 use tessera_sim::ZoneKind;
 
@@ -65,9 +68,61 @@ pub(crate) struct Cover<'a> {
     pub(crate) bare: Vec<T>,
     /// Whether weights are too many for the cache.
     pub(crate) streams: bool,
+    /// Each graph node's region label, when the recipe scopes choices.
+    pub(crate) labels: Option<Vec<String>>,
+    /// Each way's rule, kernels and seconds by node, when explaining.
+    pub(crate) priced: Option<HashMap<T, Vec<Priced>>>,
 }
 
-impl Cover<'_> {
+/// A way's rule, kernels and estimated cost.
+pub(crate) type Priced = (&'static str, Vec<&'static str>, f64, usize);
+
+/// The costed ways at one chosen node, cheapest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variants {
+    pub node: tessera_graph::NodeId,
+    pub site: String,
+    /// The kernels the plan chose here.
+    pub chosen: Vec<&'static str>,
+    /// Each way's rule, kernels, estimated milliseconds and graph ops covered.
+    pub ways: Vec<Priced>,
+}
+
+impl<'a> Cover<'a> {
+    /// The rule and kernel favored at `t`, and names barred.
+    fn scope(&self, t: T) -> (Option<&'a str>, Option<&'a str>, Vec<&'a str>) {
+        let (mut favor, mut pick, mut barred) = (None, None, Vec::new());
+        let Some(labels) = &self.labels else {
+            return (favor, pick, barred);
+        };
+        let label = &labels[self.tree.node(t).from.0 as usize];
+        for s in &self.device.scoped {
+            if in_scope(&s.at, label) {
+                favor = s.favor.as_deref().or(favor);
+                pick = s.pick.as_deref().or(pick);
+                barred.extend(s.barred.iter().map(String::as_str));
+            }
+        }
+        (favor, pick, barred)
+    }
+
+    /// The costed ways at `t`, when there are several.
+    pub(crate) fn variants(&self, t: T, choice: &Choice) -> Option<Variants> {
+        let mut ways = self.priced.as_ref()?.get(&t)?.clone();
+        if ways.len() < 2 {
+            return None;
+        }
+        ways.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let chosen = choice.drafts.iter().map(|d| d.kernel.name()).collect();
+        let node = self.tree.node(t).from;
+        Some(Variants {
+            node,
+            site: site_label(self.tree, t),
+            chosen,
+            ways,
+        })
+    }
+
     fn zones(&self) -> std::ops::Range<u32> {
         0..self.device.zones()
     }
@@ -148,26 +203,54 @@ impl Cover<'_> {
         if append.is_some() && zone != EDGE {
             return None;
         }
-        if let Term::Stage(stage @ (Stage::AllReduce | Stage::AllGather)) = &n.term {
+        if let Term::Stage(
+            stage
+            @ (Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows),
+        ) = &n.term
+        {
             let len = self.tree.elements(t);
-            let (rule, draft) = match stage {
+            let src = n.args[0];
+            let (rule, draft, moved_bytes) = match stage {
                 Stage::AllReduce => {
                     let wire = self.tree.wire(t)?;
                     let sum = AllReduce { len, wire };
-                    (AllReduce::NAME, Draft::new(sum, [n.args[0]], len))
+                    let bytes = moved(&sum, len, self.tree.bytes(t));
+                    (AllReduce::NAME, Draft::new(sum, [src], len), bytes)
                 }
-                _ => {
+                Stage::AllGather => {
                     let rows = len / n.shape.last().copied().unwrap_or(1).max(1);
                     let gather = AllGather { len, rows };
-                    (AllGather::NAME, Draft::new(gather, [n.args[0]], len))
+                    let bytes = moved(&gather, len, self.tree.bytes(t));
+                    (AllGather::NAME, Draft::new(gather, [src], len), bytes)
                 }
+                Stage::ReduceScatter => {
+                    let wire = self.tree.wire(t)?;
+                    let total = self.tree.elements(src);
+                    let whole_rows = self.tree.node(src).shape[0];
+                    let width = n.shape[1..].iter().product::<usize>();
+                    let start = self.tree.parts.rows(whole_rows, self.tree.rank as usize).0 * width;
+                    let rs = ReduceScatter { start, total, wire };
+                    let bytes = moved(&rs, total, self.tree.bytes(src));
+                    (ReduceScatter::NAME, Draft::new(rs, [src], len), bytes)
+                }
+                Stage::GatherRows => {
+                    let wire = self.tree.wire(t)?;
+                    let whole_rows = n.shape[0];
+                    let width = n.shape[1..].iter().product::<usize>();
+                    let start = self.tree.parts.rows(whole_rows, self.tree.rank as usize).0 * width;
+                    let gr = GatherRows { len, start, wire };
+                    let bytes = moved(&gr, len, self.tree.bytes(t));
+                    (GatherRows::NAME, Draft::new(gr, [src], len), bytes)
+                }
+                _ => unreachable!(),
             };
-            // A gather costs as a sum of its bytes.
-            let bytes = moved(&*draft.kernel, len, self.tree.bytes(t));
-            let moved = self.device.all_reduce(bytes)?;
+            let moved = match stage {
+                Stage::ReduceScatter | Stage::GatherRows => self.device.half_ring(moved_bytes)?,
+                _ => self.device.all_reduce(moved_bytes)?,
+            };
             let drafts = vec![draft];
             let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
-            let cost = moved + cast + self.need(n.args[0], zone)?;
+            let cost = moved + cast + self.need(src, zone)?;
             return Some(Choice {
                 rule,
                 drafts,
@@ -177,6 +260,11 @@ impl Cover<'_> {
             });
         }
         let kind = self.device.cluster.kind(zone as usize);
+        let (favor, pick, barred) = self.scope(t);
+        let device = self.device;
+        let picked =
+            |drafts: &[Draft]| pick.is_some_and(|p| drafts.iter().any(|d| d.kernel.name() == p));
+        let favors = |name: &str| device.favors(name) || favor == Some(name);
         // The winning cover gets a grid check. Tall ones retry.
         let mut skip = Vec::new();
         let (best, offered, runnable, proposed) = loop {
@@ -203,16 +291,21 @@ impl Cover<'_> {
                     });
                 }
             }
-            for rule in self.rules.clone() {
+            for ri in 0..self.rules.len() {
+                let rule = self.rules[ri];
                 let Some(drafts) = rule.propose.at(self.tree, t) else {
                     continue;
                 };
                 proposed = true;
-                if !drafts.iter().all(|d| fits(d, kind)) {
+                let fitting: Vec<Vec<Draft>> = ways(drafts)
+                    .into_iter()
+                    .filter(|w| w.iter().all(|d| fits(d, kind)))
+                    .collect();
+                if fitting.is_empty() {
                     continue;
                 }
                 offered.push(rule.name);
-                for drafts in ways(drafts) {
+                for drafts in fitting {
                     seen += 1;
                     if skip.contains(&seen) {
                         continue;
@@ -235,6 +328,11 @@ impl Cover<'_> {
                         {
                             continue;
                         }
+                    }
+                    let names =
+                        std::iter::once(rule.name).chain(drafts.iter().map(|d| d.kernel.name()));
+                    if names.into_iter().any(|name| barred.contains(&name)) {
+                        continue;
                     }
                     // A kernel the device cannot run is not a way.
                     let platform = &self.device.platform;
@@ -269,14 +367,29 @@ impl Cover<'_> {
                         continue;
                     };
                     cost -= own;
-                    // A favored rule wins here. Readers see its true cost.
-                    let favored = self.device.favors(rule.name);
-                    let beaten =
-                        |b: &Choice| match (b.rule == rule.name, self.device.favors(b.rule)) {
+                    let ops = self
+                        .priced
+                        .is_some()
+                        .then(|| self.tree.covered(t, &reads(&drafts)).len());
+                    if let (Some(priced), Some(ops)) = (&mut self.priced, ops) {
+                        let kernels: Vec<_> = drafts.iter().map(|d| d.kernel.name()).collect();
+                        let ways = priced.entry(t).or_default();
+                        match ways.iter_mut().find(|w| w.0 == rule.name && w.1 == kernels) {
+                            Some(w) => w.2 = w.2.min(cost * 1e3),
+                            None => ways.push((rule.name, kernels, cost * 1e3, ops)),
+                        }
+                    }
+                    // A picked kernel wins, then a favored rule, then cost.
+                    let (mine, favored) = (picked(&drafts), favors(rule.name));
+                    let beaten = |b: &Choice| match (picked(&b.drafts), mine) {
+                        (true, false) => false,
+                        (false, true) => true,
+                        _ => match (b.rule == rule.name, favors(b.rule)) {
                             (true, _) => cost < b.cost,
                             (false, true) => false,
                             (false, false) => favored || cost < b.cost,
-                        };
+                        },
+                    };
                     let (slot, tag) = if swallowed {
                         (&mut fallback, &mut fall_won)
                     } else {
@@ -337,7 +450,7 @@ impl Cover<'_> {
         }
         let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
         let cold = self.streams && d.reads.iter().any(weight);
-        Some(self.device.seconds_in(zone, &*d.kernel, d.len, cold))
+        Some(self.device.seconds_ref(zone, &d.kernel, d.len, cold))
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.
@@ -408,7 +521,7 @@ impl Cover<'_> {
             let runs = |d: &Draft| {
                 fits(d, kind) && d.kernel.needs().fits(platform) && grid_mismatch(d, kind).is_none()
             };
-            if drafts.iter().all(runs) {
+            if ways(drafts).into_iter().any(|w| w.iter().all(runs)) {
                 return true;
             }
         }
@@ -491,6 +604,7 @@ fn stand_in(d: &Draft) -> Step {
     Step {
         kernel: d.kernel.clone(),
         rule: "",
+        site: None,
         reads: vec![slot; d.reads.len()],
         write: slot,
         also: vec![slot; d.also.len() + 1],
@@ -511,4 +625,52 @@ fn made(d: &Draft) -> bool {
     *known
         .entry(name)
         .or_insert_with(|| matches!(d.kernel.source(), Source::Made(_)))
+}
+
+/// Concise human description of tree node `t`.
+pub(crate) fn site_label(tree: &Tree<'_>, t: T) -> String {
+    let n = tree.node(t);
+    match &n.term {
+        Term::Op(Op::Matmul) => {
+            let (x, w) = (tree.node(n.args[0]), tree.node(n.args[1]));
+            format!("matmul {:?} x {:?} ({})", x.shape, w.shape, w.form.name())
+        }
+        Term::Op(Op::Attend(a)) => {
+            let q = tree.node(n.args[0]);
+            let k = tree.node(n.args[1]);
+            let kind = match (a.ragged, a.picked) {
+                (true, true) => "attend ragged+listed",
+                (true, false) => "attend ragged",
+                (false, true) => "attend listed",
+                (false, false) => "attend",
+            };
+            format!("{kind} {:?} k={:?} ({})", q.shape, k.shape, k.form.name())
+        }
+        Term::Op(op) => format!("{op:?} {:?} ({})", n.shape, n.form.name()),
+        Term::Stage(s) => format!("{s:?} {:?} ({})", n.shape, n.form.name()),
+        Term::Leaf(_) => format!("leaf {:?} ({})", n.shape, n.form.name()),
+    }
+}
+
+/// Stable graph location for `t`: region, weight, and node id.
+pub(crate) fn graph_site(tree: &Tree<'_>, labels: Option<&[String]>, t: T) -> String {
+    let n = tree.node(t);
+    let id = n.from.0;
+    let region = labels
+        .filter(|_| !tree.g.regions.is_empty())
+        .and_then(|l| l.get(id as usize))
+        .map(String::as_str);
+    let weight = n.args.iter().find_map(|&a| match tree.node(a).term {
+        Term::Leaf(Home::Weight(w) | Home::Part(w, _)) => {
+            let p = &tree.g.weights[w as usize].path;
+            (!p.is_empty()).then(|| PathSeg::dotted(p))
+        }
+        _ => None,
+    });
+    match (region, weight) {
+        (Some(r), Some(w)) => format!("{r}:{w}@n{id}"),
+        (Some(r), None) => format!("{r}@n{id}"),
+        (None, Some(w)) => format!("{w}@n{id}"),
+        (None, None) => format!("n{id}"),
+    }
 }

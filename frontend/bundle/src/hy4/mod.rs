@@ -5,6 +5,7 @@ mod hy4_test;
 
 use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
 use crate::names::Rule;
+use crate::parts::{Cut, Part, from_streamed};
 use std::error::Error;
 use tessera_engine::hy4::{Config, PlainLatent, RotatedLatent, program, stepper};
 
@@ -19,6 +20,7 @@ arch!(
     ],
     step: step,
     forward: forward,
+    part: part,
 );
 
 const MLP: [(&str, &str); 3] = [
@@ -52,6 +54,18 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
     build(ask, false)
 }
 
+fn part(_: &Arch, cut: &Cut) -> Result<Part> {
+    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let layers = cfg.stack.layers;
+    from_streamed(
+        cut,
+        cfg,
+        layers,
+        rules,
+        [stepper::<PlainLatent>, stepper::<RotatedLatent>],
+    )
+}
+
 pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     parse_keys(json, |keys| Config::read(keys, seqs, context))
 }
@@ -78,6 +92,39 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             rules.push((format!("{dst}.fn_w"), format!("{src}.hc_fn")));
             rules.push((format!("{dst}.base"), format!("{src}.hc_base")));
             rules.push((format!("{dst}.scale"), format!("{src}.hc_scale")));
+        }
+        if let Some(slot) = c.engram_slot(l) {
+            let ep = format!("engram.{slot}");
+            let src = format!("{at}.engram_layer");
+            rules.push((
+                format!("{ep}.head_norms"),
+                format!("{src}.lookup_per_head_norms.{{}}"),
+            ));
+            rules.push((format!("{ep}.val_w"), format!("{src}.value_proj")));
+            rules.push((format!("{ep}.val_b"), format!("{src}.value_proj.bias")));
+            rules.push((
+                format!("{ep}.pre_gamma"),
+                format!("{src}.unified_pre_gamma"),
+            ));
+            for hc in 0..c.hc_mult as usize {
+                rules.push((format!("{ep}.key_w.{hc}"), format!("{src}.key_projs.{hc}")));
+                rules.push((
+                    format!("{ep}.key_b.{hc}"),
+                    format!("{src}.key_projs.{hc}.bias"),
+                ));
+                rules.push((
+                    format!("{ep}.norm_key.{hc}"),
+                    format!("{src}.norm_key.{hc}"),
+                ));
+                rules.push((
+                    format!("{ep}.norm_query.{hc}"),
+                    format!("{src}.norm_query.{hc}"),
+                ));
+                rules.push((
+                    format!("{ep}.hc_scales.{hc}"),
+                    format!("{src}.unified_per_hc_scales.{hc}"),
+                ));
+            }
         }
         let ap = if c.swa_pattern[l] {
             let p = format!("swa.{si}");

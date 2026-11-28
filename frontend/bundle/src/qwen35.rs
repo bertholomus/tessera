@@ -2,8 +2,8 @@
 
 use crate::arch::{Arch, Ask, Built, Spot, arch};
 use crate::names::{Rule, repo};
-use crate::parts::{Cut, Part};
-use crate::{Overrides, Stream, Weights, numbered, pins, pull};
+use crate::parts::{Cut, Part, from_offer};
+use crate::{Overrides, Stream, Weights, numbered, pins};
 use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::Shards;
@@ -44,9 +44,16 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let c = config(&cut.dir, cut.sized(256), &Overrides::default())?;
-    let (dir, layers) = (cut.dir.clone(), c.stack.layers);
-    Ok(Part::new(program(&c), move |g| weights(&dir, layers, g)))
+    let c = config(&cut.dir, cut.sized(256), cut.overrides)?;
+    from_offer(
+        stepper(&c),
+        cut.dir.clone(),
+        cut.manifest,
+        c.stack.layers,
+        rules(),
+        cut.user.to_vec(),
+        cut.json.to_string(),
+    )
 }
 
 arch!(
@@ -100,9 +107,4 @@ pub fn open(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Text> 
 /// The text model `dir/config.json` describes.
 pub fn config(dir: &Path, [seqs, context]: [u64; 2], overrides: &Overrides) -> Result<Config> {
     overrides.config(dir, |k| Config::read(k, seqs, context))
-}
-
-/// Every weight `graph` reads from `dir`, held, and their forms.
-pub fn weights(dir: &Path, layers: u64, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
-    pull(graph, &Shards::open(dir)?, layers, &[&rules()])
 }

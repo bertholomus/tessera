@@ -142,6 +142,16 @@ impl Options {
         filed.unwrap_or_default().then(&self.shapes)
     }
 
+    /// Lowering choices from recipe, flags and model `pins`.
+    pub fn lowering(&self, pins: Option<tessera_engine::Pins>) -> Recipe {
+        crate::task::lowering(self, pins)
+    }
+
+    /// Optional `--manifest` value from recipe or flags.
+    pub fn manifest(&self) -> Option<&str> {
+        self.given.get("--manifest").map(String::as_str)
+    }
+
     /// Takes a flag with no value. `false` if unknown.
     pub fn switch(&mut self, flag: &str) -> bool {
         match flag {
@@ -283,13 +293,30 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let also = std::mem::take(&mut options.also);
     let (failures, failed) = channel();
     let mut named = Vec::new();
+    let check = tessera_engine::check::current_scope();
+    let sizer = tessera_engine::sizer::current_scope();
     for options in std::iter::once(options).chain(also) {
         let slot = Slot::default();
         named.push((options.served(), slot.clone()));
-        let (turns, failures) = (turns.clone(), failures.clone());
+        let (turns, failures, check, sizer) = (
+            turns.clone(),
+            failures.clone(),
+            check.clone(),
+            sizer.clone(),
+        );
         std::thread::spawn(move || {
-            if let Err(e) = load(options, slot, &turns) {
-                let _ = failures.send(e);
+            let run = || {
+                if let Err(e) = load(options, slot, &turns) {
+                    let _ = failures.send(e);
+                }
+            };
+            let run = || match sizer {
+                Some(scope) => scope.run(run),
+                None => run(),
+            };
+            match check {
+                Some(scope) => scope.run(run),
+                None => run(),
             }
         });
     }
@@ -301,7 +328,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
     let limits = crate::http::Limits {
-        max_connections: options.max_connections,
+        gate: Arc::new(crate::http::Capped::new(options.max_connections)),
         cors: options.cors_origin.clone(),
         ..Default::default()
     };

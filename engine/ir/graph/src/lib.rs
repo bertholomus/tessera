@@ -1,5 +1,6 @@
 //! The model graph: typed nodes, symbolic shapes, a JSON form.
 
+mod chain;
 mod dims;
 mod infer;
 mod json;
@@ -18,21 +19,21 @@ mod trim;
 mod types;
 mod verify;
 
-pub use dims::{Dim, DimExpr, DimName, Poly, Shape, Size};
+pub use chain::layers;
+pub use dims::{Dim, DimExpr, DimName, Shape, Size};
 pub use infer::{ErrorKind, TypeError, infer};
 pub use json::{FormatError, VERSION};
 pub use node::{
     Act, Attend, CalibTap, Composite, Conv, Delta, Entry, EntryKind, Graph, Mask, Node, NodeId, Op,
-    Output, Pairs, PathSeg, Port, Region, Role, Row, Select, View, Weight,
+    Output, Pairs, PathSeg, Port, Region, Role, Row, Select, View, Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
-pub use ops::OpFacts;
-pub use own::own_rows;
+pub use own::{own_rows, own_rows_attn};
 pub use parts::Parts;
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};
 pub use shard::{Sharded, Shares, Whole, shard, shard_aligned, shard_mode};
 pub use split::{HALF_ROWS, split_batch};
-pub use stages::{Check, Facts, Lower, Pin, Place, STAGES, Stage, Takes};
+pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
 pub use types::{DType, Placement, TensorType};
 pub use verify::{VerifyError, verify};

@@ -1,6 +1,8 @@
 //! Knobs the front end sets once and the engine reads.
 
 mod backend;
+#[cfg(test)]
+mod lib_test;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_test;
@@ -9,9 +11,13 @@ pub mod progress;
 mod progress_test;
 
 pub use backend::{Backend, ByBackend};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Default prefill step rows, and the end of fine buckets.
+pub const FAST_MAX_ROWS: usize = 2048;
 
 /// Where plans run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,30 +50,72 @@ pub enum Reads {
     Direct,
 }
 
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct AsksInner {
+    count: AtomicUsize,
+    on_empty: Mutex<Vec<WakeFn>>,
+}
+
 /// Requests that want a profile now. Clones share one count.
-#[derive(Clone, Debug, Default)]
-pub struct Asks(Arc<AtomicUsize>);
+#[derive(Clone, Default)]
+pub struct Asks(Arc<AsksInner>);
+
+impl fmt::Debug for Asks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Asks")
+            .field(&self.0.count.load(Ordering::Relaxed))
+            .finish()
+    }
+}
 
 impl Asks {
     /// Counts one request until the result drops.
     pub fn hold(&self) -> Ask {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.count.fetch_add(1, Ordering::AcqRel);
         Ask(self.0.clone())
     }
 
     /// Whether any request wants a profile.
     pub fn wanted(&self) -> bool {
-        self.0.load(Ordering::Relaxed) > 0
+        self.0.count.load(Ordering::Acquire) > 0
+    }
+
+    /// Calls `wake` each time the last active `Ask` drops.
+    pub fn on_empty(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.0
+            .on_empty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(wake));
     }
 }
 
 /// One request's hold on an `Asks` count.
-#[derive(Debug)]
-pub struct Ask(Arc<AtomicUsize>);
+pub struct Ask(Arc<AsksInner>);
+
+impl fmt::Debug for Ask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Ask")
+            .field(&self.0.count.load(Ordering::Relaxed))
+            .finish()
+    }
+}
 
 impl Drop for Ask {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let hooks = self
+                .0
+                .on_empty
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for wake in hooks {
+                wake();
+            }
+        }
     }
 }
 
@@ -114,6 +162,8 @@ pub struct Settings {
     pub memory: Memory,
     /// Weights may page from the host or load by stage.
     pub weight_streaming: bool,
+    /// Paged weights copy to VRAM ahead of their reader.
+    pub weight_staging: bool,
     pub reads: Reads,
     /// The Hugging Face hub cache.
     pub hub: Option<PathBuf>,
@@ -139,6 +189,8 @@ pub struct Settings {
     pub attic: Option<Attic>,
     /// Minimum batch rows for split-batch comm/compute overlap. `0` disables.
     pub split_rows: usize,
+    /// Minimum batch rows for row ownership across ranks. `0` disables.
+    pub own_rows: usize,
 }
 
 impl Default for Settings {
@@ -154,6 +206,7 @@ impl Default for Settings {
             verbs: None,
             memory: Memory::Device,
             weight_streaming: false,
+            weight_staging: false,
             reads: Reads::Cached,
             hub: None,
             temp: None,
@@ -167,6 +220,7 @@ impl Default for Settings {
             device: None,
             attic: None,
             split_rows: 4096,
+            own_rows: 16,
         }
     }
 }

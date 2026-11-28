@@ -1,8 +1,11 @@
-use tessera_kv::{Pool, Prefixes, Tag};
+use tessera_kv::{Oldest, Pool, Prefixes, Tag};
 
 #[test]
 fn longest_newest_wins() {
-    let (mut pool, mut index) = (Pool::new(8, 2), Prefixes::new(2));
+    let (mut pool, mut index) = (
+        Pool::new(8, 2, Box::new(Oldest::default())),
+        Prefixes::new(2),
+    );
     let mut runs = Vec::new();
     for history in [vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]] {
         let run = pool.reserve(Tag(0), 4, 4).unwrap();
@@ -27,7 +30,7 @@ fn trie_matches_naive() {
         (state >> 33) as u32
     };
     for grid in [1usize, 4, 16] {
-        let mut pool = Pool::new(256, 4);
+        let mut pool = Pool::new(256, 4, Box::new(Oldest::default()));
         let mut index = Prefixes::new(grid);
         let mut naive: Vec<(tessera_kv::RunId, Vec<u32>, usize)> = Vec::new();
         let base: Vec<u32> = (0..64).map(|i| i % 5).collect();
@@ -66,6 +69,30 @@ fn trie_matches_naive() {
                     }
                 }
                 assert_eq!(index.find(&pool, tag, &q, limit), want);
+            }
+        }
+        // High-fanout prefix exercises Small->Many edge promotion and lazy pruning.
+        let mut fan = Vec::new();
+        for b in 0u32..16 {
+            let mut h = vec![99u32; grid];
+            h.extend(std::iter::repeat_n(1000 + b, grid * 2));
+            if let Ok(run) = pool.reserve(Tag(u64::from(b % 2)), 4, 4) {
+                pool.retain(run).unwrap();
+                index.keep(run, h.clone(), h.len());
+                fan.push((run, h, b));
+            }
+        }
+        for &(run, _, b) in &fan {
+            if b % 3 == 0 {
+                let _ = pool.release(run);
+            }
+        }
+        for &(run, ref h, b) in &fan {
+            let got = index.find(&pool, Tag(u64::from(b % 2)), h, h.len());
+            if b % 3 != 0 {
+                assert_eq!(got, Some((run, h.len())));
+            } else {
+                assert!(got.is_none_or(|(r, skip)| r != run && skip == grid));
             }
         }
     }

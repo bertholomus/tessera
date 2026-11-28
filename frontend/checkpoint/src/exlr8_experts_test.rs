@@ -281,12 +281,148 @@ fn check_manifest_widths(dir: &Path) {
     assert!(err.to_string().contains("mixed widths"));
 }
 
+fn check_latent_moe(dir: &Path) {
+    let lm = "model.layers.";
+    write(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &[("norm.weight", "F32", vec![1], floats(&[1.0]))],
+    );
+    write(
+        &dir.join("dense/exlr8-dense.safetensors"),
+        &[
+            (
+                &format!("{lm}0.norm.weight"),
+                "F32",
+                vec![1],
+                floats(&[1.0]),
+            ),
+            (
+                &format!("{lm}1.norm.weight"),
+                "F32",
+                vec![1],
+                floats(&[2.0]),
+            ),
+        ],
+    );
+    let mk = |n, m| {
+        (0..n)
+            .map(|i| if i % m == 0 { 0xFF } else { 1 })
+            .collect::<Vec<u8>>()
+    };
+    let (rs, ss) = (mk(128, 2), mk(256, 3));
+    let mut index: Vec<Tensor> = vec![
+        ("signs.in", "I8", vec![128], rs.clone()),
+        ("signs.out", "I8", vec![128], rs),
+        ("shared.signs.in", "I8", vec![256], ss.clone()),
+        ("shared.signs.out", "I8", vec![256], ss),
+    ];
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (i, end) in ENDS.iter().enumerate() {
+        let (rw, sw) = if i < 3 { (1, 2) } else { (128, 128) };
+        owned.push((format!("k4.{end}"), vec![2, rw], halves(&vec![1.5; 2 * rw])));
+        owned.push((
+            format!("shared.k4.{end}"),
+            vec![1, sw],
+            halves(&vec![2.5; sw]),
+        ));
+    }
+    for (name, shape, bytes) in &owned {
+        index.push((name, "F16", shape.clone(), bytes.clone()));
+    }
+    write(
+        &dir.join("experts/exlr8-layer-001.index.safetensors"),
+        &index,
+    );
+    let (rset, sone) = (ramp(2 * 8192, 5), ramp(16384, 9));
+    let mut names = Vec::new();
+    for proj in ["gate", "up", "down"] {
+        names.push((format!("trellis.{proj}"), rset.clone()));
+        names.push((format!("shared.trellis.{proj}"), sone.clone()));
+    }
+    let stored: Vec<Tensor> = names
+        .iter()
+        .map(|(n, b)| (n.as_str(), "U8", vec![b.len()], b.clone()))
+        .collect();
+    write(&dir.join("experts/exlr8-layer-001.k4.safetensors"), &stored);
+    let rel = Release::open(dir).width(4);
+    let slices = rel.slices();
+    let shape = |n: &str| slices.iter().find(|s| s.name == n).unwrap().shape.clone();
+    let at = "model.layers.1.mlp.";
+    assert_eq!(shape(&format!("{at}experts.gate.weight")), [2, 128, 128]);
+    assert_eq!(
+        shape(&format!("{at}shared_experts.gate_proj.weight")),
+        [128, 256]
+    );
+    assert_eq!(shape(&format!("{at}shared_experts.gate_proj.suh")), [256]);
+    assert_eq!(shape(&format!("{at}shared_experts.down_proj.svh")), [256]);
+    let suh = rel
+        .floats(&format!("{at}shared_experts.gate_proj.suh"))
+        .unwrap();
+    assert_eq!((suh.len(), suh[0], suh[1]), (256, -2.5, 2.5));
+    let svh = rel
+        .floats(&format!("{at}shared_experts.down_proj.svh"))
+        .unwrap();
+    assert_eq!((svh.len(), svh[0], svh[1]), (256, -2.5, 2.5));
+}
+
+/// One whole-tensor file, and a width for each expert.
+fn check_mixed_widths(dir: &Path) {
+    let scale = "model.layers.0.attn.q_proj.scale";
+    write(
+        &dir.join("model-nonexperts.safetensors"),
+        &[(scale, "F32", vec![1], floats(&[7.0]))],
+    );
+    write_layer(dir, 0, &[2, 3, 4], "");
+    assert!(crate::exlr8::is_release(dir));
+    write_manifest(
+        dir,
+        "mix",
+        r#"{"layers": {"0": {
+            "gate": [[3, 3], [2, 2]],
+            "up": [[4, 4], [4, 4]],
+            "down": [3, 2]
+        }}}"#,
+    );
+    let r = Release::open(dir).manifest("mix").unwrap();
+    assert_eq!(r.floats(scale).unwrap(), [7.0]);
+    let at = "model.layers.0.mlp.experts.";
+    assert_eq!(form_name(&r, &format!("{at}up.weight")), "trellis_k4");
+    let su = r.floats(&format!("{at}gate.su")).unwrap();
+    assert_eq!((su[0], su[128]), (3.5, 2.5));
+    let sv = r.floats(&format!("{at}down.sv")).unwrap();
+    assert_eq!((sv[0], sv[128]), (4.5, 3.5));
+    let mix = trellis::mixed_for(trellis::Codebook::Mcg).unwrap();
+    for (p, shape) in [("gate", [2, 128, 128]), ("down", [2 * 128, 128, 1])] {
+        let name = format!("{at}{p}.weight");
+        assert_eq!(form_name(&r, &name), "trellis_mix");
+        let set = r.packed(&name, None).unwrap();
+        let mut want = Vec::new();
+        for (e, k) in [3, 2].into_iter().enumerate() {
+            let one = Release::open(dir).width(k).packed(&name, None).unwrap();
+            let form = trellis::form_for(k, trellis::Codebook::Mcg).unwrap();
+            let n = 128 * 128;
+            want.extend_from_slice(&form.unpack_all(&one)[e * n..(e + 1) * n]);
+        }
+        assert_eq!(mix.unpack_all(&set), want, "{p}");
+        let second = r.packed_share(&name, (1, 1)).unwrap();
+        assert_eq!(Some(second), mix.share(&set, [1, 2, 128 * 128], [1, 1]));
+        let axis = if p == "down" { 2 } else { 1 };
+        let inner = r.packed_axis(&name, axis, (0, 128)).unwrap();
+        assert_eq!(Some(inner), mix.share(&set, shape, [0, 128]), "{p}");
+    }
+    write_manifest(dir, "short", r#"{"layers": {"0": {"down": [3, 2, 4]}}}"#);
+    let short = Release::open(dir).manifest("short").unwrap();
+    assert!(short.packed(&format!("{at}down.weight"), None).is_err());
+}
+
 #[test]
 fn experts_and_manifests() {
     let dir = tessera_testkit::scratch(&format!("{}-exlr8-experts", std::process::id()));
     check_single_width(&dir.join("single"));
     check_axis_slicing(&dir.join("axis"));
     check_manifest_widths(&dir.join("manifest"));
+    check_latent_moe(&dir.join("latent"));
+    check_mixed_widths(&dir.join("mixed"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

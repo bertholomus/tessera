@@ -1,7 +1,7 @@
 //! HTTP/1.1 on std threads: one thread per connection.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -19,7 +19,6 @@ tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_tot
 pub struct Request {
     pub method: String,
     pub path: String,
-    pub query: String,
     /// Header names in lower case, and values.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -61,8 +60,46 @@ impl Response {
     }
 }
 
+/// Chooses the connections to serve. Threads share one gate.
+pub trait Gate: Send + Sync {
+    /// Whether to serve `peer`. A yes counts it open.
+    fn enter(&self, peer: Option<SocketAddr>) -> bool;
+    /// A served connection from `peer` ended.
+    fn leave(&self, peer: Option<SocketAddr>);
+}
+
+/// Serves at most `max` connections at once.
+pub(crate) struct Capped {
+    max: usize,
+    open: AtomicUsize,
+}
+
+impl Capped {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            max,
+            open: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Gate for Capped {
+    fn enter(&self, _peer: Option<SocketAddr>) -> bool {
+        let entered = self.open.fetch_add(1, Ordering::Relaxed) < self.max;
+        if !entered {
+            self.open.fetch_sub(1, Ordering::Relaxed);
+        }
+        entered
+    }
+
+    fn leave(&self, _peer: Option<SocketAddr>) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Limits {
-    pub max_connections: usize,
+    /// Chooses the connections to serve.
+    pub gate: Arc<dyn Gate>,
     pub max_body: usize,
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
@@ -78,7 +115,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            max_connections: 64,
+            gate: Arc::new(Capped::new(64)),
             max_body: 32 << 20,
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
@@ -126,12 +163,12 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Lowers the count when its connection ends.
-struct Held(Arc<AtomicUsize>);
+/// Tells the gate when its connection ends.
+struct Held(Arc<dyn Gate>, Option<SocketAddr>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.leave(self.1);
         OPEN.sub(1);
     }
 }
@@ -143,7 +180,6 @@ where
 {
     let limits = Arc::new(limits);
     let route = Arc::new(route);
-    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -154,9 +190,8 @@ where
                 continue;
             }
         };
-        let held = Held(open.clone());
-        OPEN.add(1);
-        if open.fetch_add(1, Ordering::Relaxed) >= limits.max_connections {
+        let peer = stream.peer_addr().ok();
+        if !limits.gate.enter(peer) {
             REFUSED.add(1);
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
             let _ = head(
@@ -169,6 +204,8 @@ where
             );
             continue;
         }
+        let held = Held(limits.gate.clone(), peer);
+        OPEN.add(1);
         let (limits, route) = (limits.clone(), route.clone());
         std::thread::spawn(move || {
             let _held = held;
@@ -218,6 +255,47 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             return;
         }
     }
+}
+
+/// Reads `dst` completely from `stream` before `deadline`.
+fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], deadline: Instant) -> Result<(), Fail> {
+    while !dst.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(ErrorKind::TimedOut).into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = stream.read(dst)?;
+        if n == 0 {
+            return Err(Fail::Gone);
+        }
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+/// Reads `length` body bytes from `buffer` and `stream` directly.
+fn read_body(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, Fail> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if buffer.len() >= length {
+        if buffer.len() == length {
+            return Ok(std::mem::take(buffer));
+        }
+        return Ok(buffer.drain(..length).collect());
+    }
+    let mut body = vec![0u8; length];
+    let have = buffer.len();
+    body[..have].copy_from_slice(buffer);
+    buffer.clear();
+    read_into(stream, &mut body[have..], deadline)?;
+    Ok(body)
 }
 
 /// Reads until `deadline`. `Ok(0)`: the peer closed.
@@ -300,11 +378,10 @@ fn read(
             return Err(Fail::Status(413));
         }
         let target = parsed.path.unwrap_or("/");
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
         let mut request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
-            query: query.to_string(),
             headers,
             body: Vec::new(),
         };
@@ -315,14 +392,7 @@ fn read(
         let deadline = Instant::now() + limits.body_timeout;
         request.body = match chunked {
             true => read_chunked(stream, buffer, limits, deadline)?,
-            false => {
-                while buffer.len() < length {
-                    if fill(stream, buffer, deadline)? == 0 {
-                        return Err(Fail::Gone);
-                    }
-                }
-                buffer.drain(..length).collect()
-            }
+            false => read_body(stream, buffer, length, deadline)?,
         };
         return Ok(Some((request, close)));
     }
@@ -380,17 +450,23 @@ fn read_chunked(
         if next > limits.max_body {
             return Err(Fail::Status(413));
         }
-        let need = size.checked_add(2).ok_or(Fail::Status(413))?;
-        while buffer.len() < need {
+        let start = body.len();
+        body.resize(next, 0);
+        let take = buffer.len().min(size);
+        body[start..start + take].copy_from_slice(&buffer[..take]);
+        buffer.drain(..take);
+        if take < size {
+            read_into(stream, &mut body[start + take..], deadline)?;
+        }
+        while buffer.len() < 2 {
             if fill(stream, buffer, deadline)? == 0 {
                 return Err(Fail::Gone);
             }
         }
-        if &buffer[size..size + 2] != b"\r\n" {
+        if &buffer[..2] != b"\r\n" {
             return Err(Fail::Status(400));
         }
-        body.extend_from_slice(&buffer[..size]);
-        buffer.drain(..size + 2);
+        buffer.drain(..2);
     }
 }
 

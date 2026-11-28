@@ -227,6 +227,11 @@ pub fn shared<T>(_: u32) -> Shared<T> {
     device()
 }
 
+/// `len` elements of register-local memory. `len` is fixed when built.
+pub fn local<T>(_: usize) -> Vec<T> {
+    device()
+}
+
 impl<T> Index<u32> for Shared<T> {
     type Output = T;
 
@@ -342,6 +347,7 @@ impl Tiles {
 macro_rules! stub {
     (fn [$($doc:tt)*] $name:ident ($($arg:ident),*) -> $ret:ident) => {
         $($doc)*
+        #[allow(dead_code, reason = "kernel bodies call only some intrinsics")]
         pub fn $name($(_: $arg),*) -> $ret {
             device()
         }

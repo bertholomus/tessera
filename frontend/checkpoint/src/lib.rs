@@ -5,6 +5,8 @@ pub mod exlr8;
 mod exlr8_experts;
 #[cfg(test)]
 mod exlr8_experts_test;
+mod exlr8_pack;
+mod exlr8_shard;
 #[cfg(test)]
 mod exlr8_test;
 mod file;
@@ -23,6 +25,8 @@ mod offer;
 #[cfg(test)]
 mod offer_test;
 mod pickle;
+#[cfg(test)]
+mod pickle_test;
 mod quant;
 #[cfg(test)]
 mod quant_test;

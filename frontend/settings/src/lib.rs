@@ -19,6 +19,8 @@ struct Env {
     memory: Option<String>,
     /// `true` lets weights page or load by stage.
     allow_weight_streaming: Option<bool>,
+    /// `true` copies paged weights ahead of their reader.
+    stage_weights: Option<bool>,
     /// `cached` or `direct`.
     reads: Option<String>,
     /// Launches per profile report, or `dynamic`.
@@ -36,6 +38,8 @@ struct Env {
     attic_key_file: Option<PathBuf>,
     /// Minimum batch rows for split-batch overlap, or `0`.
     split_rows: Option<usize>,
+    /// Minimum batch rows for row ownership, or `0`.
+    own_rows: Option<usize>,
 }
 
 /// Reads `TESSERA_` variables. Bad values panic, empty ones are unset.
@@ -90,6 +94,7 @@ pub fn read() -> Settings {
         verbs: env.verbs,
         memory: env.memory.map_or(Memory::Device, |m| memory(&m)),
         weight_streaming: env.allow_weight_streaming.unwrap_or(false),
+        weight_staging: env.stage_weights.unwrap_or(false),
         reads: env.reads.map_or(Reads::Cached, |r| reads(&r)),
         hub,
         temp: Some(std::env::temp_dir()),
@@ -103,6 +108,7 @@ pub fn read() -> Settings {
         device: env.device,
         attic: parse_attic(env.attic.as_deref(), env.attic_key_file, &var),
         split_rows: env.split_rows.unwrap_or(4096),
+        own_rows: env.own_rows.unwrap_or(16),
     }
 }
 
@@ -112,39 +118,6 @@ pub const HUB: &str = "huggingface.co";
 /// The hub URL of `file` in `repo` at `revision`.
 pub fn resolve(repo: &str, revision: &str, file: &str) -> String {
     format!("https://{HUB}/{repo}/resolve/{revision}/{file}")
-}
-
-/// The proxy for `host`, or `None` to fetch directly.
-#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
-pub fn proxy(host: &str) -> Option<String> {
-    let vars = |up: &str, low: &str| {
-        std::env::var(up)
-            .or_else(|_| std::env::var(low))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    };
-    let (https, http, no) = (
-        vars("HTTPS_PROXY", "https_proxy"),
-        vars("HTTP_PROXY", "http_proxy"),
-        vars("NO_PROXY", "no_proxy"),
-    );
-    select(&https, &http, &no, host).map(str::to_owned)
-}
-
-/// One of `https` or `http`, unless `no_proxy` exempts `host`.
-fn select<'a>(
-    https: &'a Option<String>,
-    http: &'a Option<String>,
-    no_proxy: &Option<String>,
-    host: &str,
-) -> Option<&'a str> {
-    for name in no_proxy.as_deref().unwrap_or_default().split(',') {
-        let name = name.trim().trim_start_matches('.');
-        if name == "*" || host == name || host.ends_with(&format!(".{name}")) {
-            return None;
-        }
-    }
-    https.as_deref().or(http.as_deref())
 }
 
 /// `HF_TOKEN`, else the token file the Hugging Face tools write.

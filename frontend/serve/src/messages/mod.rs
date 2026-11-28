@@ -453,7 +453,9 @@ impl Started {
         let mut text = String::new();
         while let Ok(step) = self.steps.recv() {
             match step {
-                Step::Token { text: piece, .. } => text.push_str(&piece),
+                Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
+                    text.push_str(&piece)
+                }
                 Step::Done {
                     text: tail,
                     finish,
@@ -531,7 +533,7 @@ impl Started {
         let mut called = false;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
-                Step::Token { text, .. } => (text, None),
+                Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
                     text,
                     finish,
@@ -609,6 +611,42 @@ fn emit_event(
             let idx = open.unwrap().1;
             let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": s}});
             send("content_block_delta", delta)
+        }
+        ResponseEvent::ToolCallStart { id, name, .. } => {
+            *called = true;
+            if let Some((_, idx)) = open.take()
+                && !send(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": idx}),
+                )
+            {
+                return false;
+            }
+            let idx = *next_idx;
+            *next_idx += 1;
+            *open = Some(("tool_use", idx));
+            let id = id.unwrap_or_else(|| next_id("toolu"));
+            let start = json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}});
+            send("content_block_start", start)
+        }
+        ResponseEvent::ToolCallArgs(raw) => {
+            if raw.is_empty() {
+                return true;
+            }
+            let Some(("tool_use", idx)) = *open else {
+                return true;
+            };
+            let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}});
+            send("content_block_delta", delta)
+        }
+        ResponseEvent::ToolCallEnd => {
+            if let Some(("tool_use", idx)) = open.take() {
+                return send(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": idx}),
+                );
+            }
+            true
         }
         ResponseEvent::ToolCall(tc) => {
             *called = true;

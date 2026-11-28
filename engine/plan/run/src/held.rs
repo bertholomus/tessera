@@ -11,6 +11,22 @@ use tessera_mem::{Buffer, View, ViewMut};
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
 const LEAST: usize = 4;
 
+/// Allocates and zeroes a device buffer for `holds`.
+pub(crate) fn alloc_buf<D: Device>(
+    ctx: &D,
+    unified: bool,
+    bytes: usize,
+    holds: Holds,
+) -> Result<DeviceBuffer<D>, Error> {
+    let buffer = match holds {
+        Holds::Weights if unified => DeviceBuffer::pinned(ctx, bytes)?,
+        Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
+        _ => DeviceBuffer::alloc(ctx, bytes)?,
+    };
+    buffer.zero()?;
+    Ok(buffer)
+}
+
 type WeightKey = (u32, Option<u8>);
 
 /// One weight or kept entry's span inside a held buffer.
@@ -72,6 +88,22 @@ pub struct Held {
 impl Held {
     pub fn get(&self, slot: Slot) -> &Buffer {
         &self.all[self.bound[slot.buffer as usize]]
+    }
+
+    /// The plan's largest scratch buffer, and the bytes it writes.
+    pub(crate) fn scratch_tail(&self, plan: &Plan) -> Option<(&Buffer, usize)> {
+        let mut best: Option<(&Buffer, usize)> = None;
+        for (b, &need) in plan.buffers.iter().enumerate() {
+            let at = self.bound[b];
+            if !self.scratch.values().any(|slots| slots.contains(&at)) {
+                continue;
+            }
+            let buf = &self.all[at];
+            if best.is_none_or(|(held, _)| buf.bytes() > held.bytes()) {
+                best = Some((buf, need));
+            }
+        }
+        best
     }
 
     /// Bytes of every live buffer.
@@ -342,20 +374,110 @@ impl Held {
         Cow::Owned(out)
     }
 
+    /// Uploads `bytes` to every matching held place of `(weight, part)`.
+    pub fn upload_held(
+        &mut self,
+        weight: u32,
+        part: Option<u8>,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let Some(places) = self.weights.get(&(weight, part)) else {
+            return Ok(());
+        };
+        let targets: Vec<Place> = places
+            .iter()
+            .copied()
+            .filter(|p| p.bytes == bytes.len())
+            .collect();
+        for p in targets {
+            self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Stages missing weight arenas from `plan` without rebinding.
+    pub(crate) fn stage_weights(
+        &mut self,
+        plan: &Plan,
+        mut alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
+    ) -> Result<(), Error> {
+        let count = plan.buffers.len();
+        let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
+        for l in &plan.weights {
+            let entry = ((l.weight, l.part), l.slot.start(), l.slot.bytes());
+            weights[l.slot.buffer as usize].push(entry);
+        }
+        for (b, entries) in weights.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let zone = plan.zone(b as u32);
+            let covered = self.weights.get(&entries[0].0).is_some_and(|places| {
+                places.iter().any(|p| {
+                    self.all[p.buffer].zone == zone
+                        && entries.iter().all(|&(key, _, bytes)| {
+                            self.weights.get(&key).is_some_and(|list| {
+                                list.iter()
+                                    .any(|q| q.buffer == p.buffer && q.bytes == bytes)
+                            })
+                        })
+                })
+            });
+            if covered {
+                continue;
+            }
+            let fresh = self.bind_weights(zone, plan.buffers[b], entries, &mut alloc)?;
+            // Drop smaller weight arenas wholly covered by `fresh`.
+            let mut old_bufs = Vec::new();
+            for &(key, _, bytes) in entries {
+                if let Some(list) = self.weights.get(&key) {
+                    for p in list {
+                        if p.buffer != fresh
+                            && p.bytes == bytes
+                            && self.all[p.buffer].zone == zone
+                            && !old_bufs.contains(&p.buffer)
+                        {
+                            old_bufs.push(p.buffer);
+                        }
+                    }
+                }
+            }
+            for ob in old_bufs {
+                let subset = self.weights.iter().all(|(key, list)| {
+                    !list.iter().any(|p| p.buffer == ob)
+                        || list.iter().filter(|p| p.buffer == ob).all(|p| {
+                            self.weights.get(key).is_some_and(|l| {
+                                l.iter().any(|q| q.buffer == fresh && q.bytes == p.bytes)
+                            })
+                        })
+                });
+                if subset {
+                    for list in self.weights.values_mut() {
+                        list.retain(|p| p.buffer != ob);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Binds `plan`'s buffers. Returns true if any buffer dropped.
     pub fn bind(
         &mut self,
         plan: &Plan,
         alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
     ) -> Result<bool, Error> {
-        self.bind_sized(plan, |_, _| None, alloc)
+        let mut retired = Vec::new();
+        let replaced = self.bind_sized(plan, |_, _| None, &mut retired, alloc)?;
+        Ok(replaced || !retired.is_empty())
     }
 
-    /// As `bind`, allowing custom byte spans for paged weight descriptors.
-    pub fn bind_sized(
+    /// As `bind`, appending retired buffers for caller-deferred drop.
+    pub(crate) fn bind_sized(
         &mut self,
         plan: &Plan,
         sized: impl Fn(u32, Option<u8>) -> Option<usize>,
+        retired: &mut Vec<Buffer>,
         mut alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
     ) -> Result<bool, Error> {
         let count = plan.buffers.len();
@@ -369,7 +491,7 @@ impl Held {
         for &(index, slot) in &plan.kept {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
-        self.bound.clear();
+        let mut bound = Vec::with_capacity(count);
         let mut seen: HashMap<u32, usize> = HashMap::new();
         let mut replaced = false;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
@@ -379,23 +501,24 @@ impl Held {
                 self.bind_weights(zone, bytes, &weights[b], &mut alloc)?
             } else if !kept[b].is_empty() {
                 let entries = kept_spans(&mut kept[b], bytes);
-                self.bind_kept(zone, bytes, &entries, &mut alloc)?
+                self.bind_kept(zone, bytes, &entries, &mut alloc, &mut replaced)?
             } else if is_table {
                 self.bind_table(zone, bytes, &mut alloc)?
             } else {
                 let slot = seen.entry(zone).or_insert(0);
                 let idx = *slot;
                 *slot += 1;
-                self.bind_scratch(zone, idx, bytes, &mut alloc, &mut replaced)?
+                self.bind_scratch(zone, idx, bytes, &mut alloc, retired)?
             };
-            self.bound.push(at);
+            bound.push(at);
         }
-        let dropped = self.compact();
+        self.bound = bound;
+        self.compact(retired);
         self.kept_spans.clear();
         for p in self.kept.values() {
             self.kept_spans.insert((p.buffer, p.offset), p.bytes);
         }
-        Ok(replaced || dropped)
+        Ok(replaced)
     }
 
     /// Reuses a zone's `slot`-th scratch buffer, growing in place.
@@ -405,7 +528,7 @@ impl Held {
         slot: usize,
         bytes: usize,
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
-        replaced: &mut bool,
+        retired: &mut Vec<Buffer>,
     ) -> Result<usize, Error> {
         let slots = self.scratch.entry(zone).or_default();
         if let Some(&at) = slots.get(slot) {
@@ -414,8 +537,8 @@ impl Held {
             }
             // Scratch grows in steps, so a growing context reuses it.
             let want = bytes.max(LEAST).next_power_of_two();
-            self.all[at] = alloc(zone, want, Holds::Other)?;
-            *replaced = true;
+            let fresh = alloc(zone, want, Holds::Other)?;
+            retired.push(std::mem::replace(&mut self.all[at], fresh));
             return Ok(at);
         }
         let want = bytes.max(LEAST).next_power_of_two();
@@ -425,8 +548,8 @@ impl Held {
         Ok(at)
     }
 
-    /// Drops unreferenced buffers in `all`. True if any dropped.
-    fn compact(&mut self) -> bool {
+    /// Moves unreferenced buffers in `all` into `retired`.
+    fn compact(&mut self, retired: &mut Vec<Buffer>) {
         let mut keep = vec![false; self.all.len()];
         for places in self.weights.values() {
             for p in places {
@@ -448,7 +571,7 @@ impl Held {
             keep[at] = true;
         }
         if keep.iter().all(|&k| k) {
-            return false;
+            return;
         }
         let old = std::mem::take(&mut self.all);
         let mut remap = vec![0usize; old.len()];
@@ -456,6 +579,8 @@ impl Held {
             if keep[at] {
                 remap[at] = self.all.len();
                 self.all.push(buf);
+            } else {
+                retired.push(buf);
             }
         }
         for places in self.weights.values_mut() {
@@ -477,7 +602,6 @@ impl Held {
         for at in &mut self.bound {
             *at = remap[*at];
         }
-        true
     }
 
     /// Reuses a matching weight arena, else allocates and copies.
@@ -525,7 +649,6 @@ impl Held {
         self.all.push(buf);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
-            list.retain(|p| p.bytes == bytes);
             let place = Place {
                 buffer: at,
                 offset,
@@ -538,13 +661,14 @@ impl Held {
         Ok(at)
     }
 
-    /// Reuses a matching kept arena, else allocates a fresh one.
+    /// Reuses a matching kept arena, else copies live bytes.
     fn bind_kept(
         &mut self,
         zone: u32,
         plan_bytes: usize,
         entries: &[(u32, usize, usize)],
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
+        replaced: &mut bool,
     ) -> Result<usize, Error> {
         let need = plan_bytes.max(LEAST);
         if let Some(first) = self.kept.get(&entries[0].0).copied() {
@@ -563,15 +687,45 @@ impl Held {
                 }
             }
         }
-        let at = self.all.len();
-        self.all.push(alloc(zone, need, Holds::Kept)?);
+        let mut buf = alloc(zone, need, Holds::Kept)?;
         for &(index, offset, bytes) in entries {
-            let place = Place {
-                buffer: at,
-                offset,
-                bytes,
-            };
-            self.kept.insert(index, place);
+            if let Some(old) = self.kept.get(&index).copied() {
+                let len = old.bytes.min(bytes);
+                copy_span(&self.all[old.buffer], old.offset, &mut buf, offset, len)?;
+            }
+        }
+        // Replace dedicated mapped buffers in place to avoid peak spikes.
+        let reuse = (entries.len() == 1)
+            .then(|| self.kept.get(&entries[0].0).copied())
+            .flatten();
+        let at = match reuse.filter(|old| {
+            self.all[old.buffer].backing().mapped().is_some()
+                && self
+                    .kept
+                    .values()
+                    .filter(|p| p.buffer == old.buffer)
+                    .count()
+                    == 1
+        }) {
+            Some(old) => {
+                self.all[old.buffer] = buf;
+                *replaced = true;
+                old.buffer
+            }
+            None => {
+                self.all.push(buf);
+                self.all.len() - 1
+            }
+        };
+        for &(index, offset, bytes) in entries {
+            self.kept.insert(
+                index,
+                Place {
+                    buffer: at,
+                    offset,
+                    bytes,
+                },
+            );
         }
         Ok(at)
     }

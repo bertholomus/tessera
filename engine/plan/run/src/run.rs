@@ -1,8 +1,8 @@
 //! Work every backend's plan runner does.
 
-use crate::Error;
 use crate::held::Held;
 use crate::profile::Profile;
+use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -10,10 +10,13 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Reads};
-use tessera_gpukit::{Limits, Platform};
+use tessera_gpukit::Platform;
 use tessera_graph::DimName;
+use tessera_kv::Move;
 use tessera_lower::form::{F32_FORM, Load};
-use tessera_lower::{Filed, Launch, Launching, Loaded, Plan, Share, Slot, Weight};
+use tessera_lower::{
+    Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
+};
 use tessera_mem::{Tensor, View, copy};
 
 /// State every runner keeps: a plan, its buffers and sizes.
@@ -27,21 +30,30 @@ pub struct Base {
     launches: Vec<OnceLock<Vec<Launch>>>,
     /// The most bytes a plan may use. `None` checks nothing.
     pub(crate) budget: Option<u64>,
+    /// Bytes the runner holds beside the plan's buffers.
+    pub(crate) beside: u64,
     /// Whether weights past the budget may page from the host.
     pub(crate) streams: bool,
+    /// Cold experts copy to VRAM ahead of their reader.
+    pub(crate) stages: bool,
+    /// Set once a sum transport shares the host bus.
+    pub(crate) shared_bus: bool,
     /// Seconds per step kernel, while profiling.
     pub(crate) profile: Option<Profile>,
     pub(crate) reads: Reads,
+    /// Alternate-plan whole weight slots filled alongside the base plan.
+    pub(crate) extra_weights: Vec<Loaded>,
 }
 
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub(crate) fn new(memory: Memory, platform: &Platform) -> Self {
-        // A tenth of the device stays spare.
+        // Discrete GPUs keep a tenth spare.
         let budget = match memory {
             Memory::Off => None,
             Memory::Bytes(bytes) => Some(bytes),
             Memory::Device if platform.memory == 0 => None,
+            Memory::Device if platform.integrated => Some(platform.memory),
             Memory::Device => Some(platform.memory - platform.memory / 10),
         };
         Self {
@@ -54,6 +66,37 @@ impl Base {
     pub(crate) fn extend_budget(&mut self, extra: u64) {
         if let Some(budget) = &mut self.budget {
             *budget = budget.saturating_add(extra);
+        }
+    }
+
+    /// Memory budget in bytes, if bounded.
+    pub fn budget(&self) -> Option<u64> {
+        self.budget
+    }
+
+    /// Budget bytes in use: the plan and the expert cache.
+    pub fn planned(&self) -> u64 {
+        let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
+        buffers + self.beside
+    }
+
+    /// Whether `weight` has a staged whole slot.
+    pub fn has_extra_weight(&self, weight: u32) -> bool {
+        self.extra_weights.iter().any(|l| l.weight == weight)
+    }
+
+    /// Records weight slots of `plan` absent from `self.plan`.
+    pub(crate) fn record_extra_weights(&mut self, plan: &Plan) {
+        for &l in &plan.weights {
+            let present = self.plan.weights.iter().any(|b| {
+                b.weight == l.weight && b.part == l.part && b.slot.bytes() == l.slot.bytes()
+            });
+            let dup = self.extra_weights.iter().any(|e| {
+                e.weight == l.weight && e.part == l.part && e.slot.bytes() == l.slot.bytes()
+            });
+            if !present && !dup {
+                self.extra_weights.push(l);
+            }
         }
     }
 
@@ -74,11 +117,8 @@ impl Base {
         self.fresh_with(plan, 0)
     }
 
-    /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
-    pub(crate) fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {
-        if plan.id != 0 && plan.id == self.plan.id {
-            return Ok(false);
-        }
+    /// Checks `plan`'s zone and memory budget with `extra` bytes.
+    pub(crate) fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
@@ -88,6 +128,15 @@ impl Base {
         {
             return Err(Error::OverBudget { planned, budget });
         }
+        Ok(())
+    }
+
+    /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
+    pub(crate) fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {
+        if plan.id != 0 && plan.id == self.plan.id {
+            return Ok(false);
+        }
+        self.validate(plan, extra)?;
         Ok(true)
     }
 
@@ -101,6 +150,29 @@ impl Base {
         };
         let unbound = self.launches[step].get_or_init(|| self.plan.steps[step].launches());
         unbound.iter().map(bound).collect()
+    }
+
+    /// Runtime dimensions referenced by `steps`, sorted and unique.
+    pub(crate) fn step_dims(&self, steps: Range<usize>) -> Vec<DimName> {
+        let mut dims = Vec::new();
+        for step in steps {
+            let unbound = self.launches[step].get_or_init(|| self.plan.steps[step].launches());
+            for launch in unbound {
+                for arg in &launch.args {
+                    if let Arg::Size(Extent::Dim { name, .. })
+                    | Arg::Buffer(_, Extent::Dim { name, .. }) = *arg
+                    {
+                        dims.push(name);
+                    }
+                }
+                if let Shape::Runtime(Extent::Dim { name, .. }) = launch.shape {
+                    dims.push(name);
+                }
+            }
+        }
+        dims.sort_unstable();
+        dims.dedup();
+        dims
     }
 }
 
@@ -165,6 +237,7 @@ pub trait Run {
         page: usize,
         dst: &mut [u8],
     ) -> Result<bool, Error> {
+        self.check_ready()?;
         if phys.is_empty() {
             return Ok(true);
         }
@@ -184,6 +257,7 @@ pub trait Run {
 
     /// Uploads `phys` physical KV pages packed in `src`.
     fn upload_kept_pages(&mut self, phys: &[u32], page: usize, src: &[u8]) -> Result<bool, Error> {
+        self.check_ready()?;
         if phys.is_empty() {
             return Ok(true);
         }
@@ -201,18 +275,22 @@ pub trait Run {
         Ok(true)
     }
 
-    /// Opens a pinned device-mapped host KV pool of `pages`.
-    fn open_host_kv(&mut self, _pages: usize, _page: usize) -> Result<bool, Error> {
-        Ok(false)
+    /// Opens a device-mapped host KV pool of `pages`.
+    fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> {
+        Ok(HostPool::None)
     }
 
-    /// Promotes or demotes `(vram_phys, host_phys)` sparse KV page pairs.
-    fn move_kv_pages(&mut self, _promote: bool, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
+    /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
+    fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
         Ok(false)
     }
 
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// Stages extra weight arenas from `plan` before loading.
+    fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
+        Ok(())
+    }
     /// Gives a runtime dimension its value for the next launches.
     fn bind(&mut self, name: DimName, value: u32) {
         self.base_mut().bound.insert(name, value);
@@ -234,6 +312,10 @@ pub trait Run {
     /// Times `step`'s `TS_MARK()` gaps. `None` on Metal and hosts.
     fn marks(&mut self, _step: usize) -> Result<Option<crate::Marks>, Error> {
         Ok(None)
+    }
+    /// Compiled resource counts and occupancy for `step`, if known.
+    fn step_attrs(&self, _step: usize) -> Option<tessera_gpukit::device::KernelAttrs> {
+        None
     }
     /// Runs these steps as `submit` does, timed by the device.
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
@@ -289,10 +371,6 @@ pub trait Run {
     fn compiled(&self) -> (usize, usize) {
         (0, 0)
     }
-    /// The hardware's limits for one group of threads.
-    fn limits(&self) -> Limits {
-        self.platform().limits
-    }
     /// The hardware as asked, with its table row.
     fn platform(&self) -> Platform;
     /// How the hardware's tiles round.
@@ -309,16 +387,19 @@ pub trait Run {
 
     /// Uploads packed bytes for `weight` into `slot`.
     fn upload_weight(&mut self, _weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
+        self.check_ready()?;
         self.held_mut().upload(slot, bytes)
     }
 
     /// Uploads a weight as stored, widened where a slot differs.
     fn load_weight(&mut self, weight: u32, w: &Weight) -> Result<(), Error> {
+        self.check_ready()?;
+        let has_extra = self.base().has_extra_weight(weight);
         let (form, bytes) = match w {
             Weight::Floats(t) => return self.load(weight, t.view()),
             Weight::Packed(form, bytes) => (form, bytes),
             Weight::Filed(form, file) => {
-                if filed(self, weight, *form, file.as_ref())? {
+                if !has_extra && filed(self, weight, *form, file.as_ref())? {
                     return Ok(());
                 }
                 let reads = self.base().reads;
@@ -331,68 +412,100 @@ pub trait Run {
             .copied()
             .collect();
         if loaded.iter().any(|l| l.part.is_some()) {
-            return parts(self, weight, *form, bytes, &loaded);
-        }
-        // A file stored whole loads into other forms decoded.
-        let whole = form.split(bytes).is_some();
-        // Bytes a reader already cut fill the slot.
-        let cut = loaded
-            .first()
-            .is_some_and(|l| form.bytes(l.slot.len) == bytes.len());
-        let part = match loaded.first().and_then(|l| l.share).filter(|_| !cut) {
-            None => None,
-            Some(share) => match share.of(*form, bytes) {
-                Some(part) => Some(part),
-                // Decoding into the same form would round it twice.
-                None if loaded.iter().any(|l| l.slot.form.name() == form.name()) => {
-                    let (form, why) = (form.name(), "a share cuts its blocks");
-                    return Err(Error::WeightParts { weight, form, why });
+            parts(self, weight, *form, bytes, &loaded)?;
+        } else {
+            // A file stored whole loads into other forms decoded.
+            let whole = form.split(bytes).is_some();
+            // Bytes a reader already cut fill the slot.
+            let cut = loaded
+                .first()
+                .is_some_and(|l| fits_slot(*form, l.slot, bytes));
+            let shared = loaded
+                .first()
+                .filter(|_| !cut)
+                .and_then(|l| l.share.map(|s| (l.slot, s)));
+            let part = match shared {
+                None => None,
+                Some((slot, share)) => {
+                    if !whole && !fits_whole(*form, slot, share, bytes) {
+                        let form = form.name();
+                        return Err(Error::WeightSize { weight, form });
+                    }
+                    match share.slice(*form, bytes, slot.len) {
+                        Some(part) => Some(part),
+                        // Decoding into the same form would round it twice.
+                        None if loaded.iter().any(|l| l.slot.form.name() == form.name()) => {
+                            let (form, why) = (form.name(), "a share cuts its blocks");
+                            return Err(Error::WeightParts { weight, form, why });
+                        }
+                        None => {
+                            unpacked(self, weight, *form, bytes, share)?;
+                            if has_extra {
+                                load_extra_packed(self, weight, *form, bytes)?;
+                            }
+                            return Ok(());
+                        }
+                    }
                 }
-                None => return unpacked(self, weight, *form, bytes, share),
-            },
-        };
-        let bytes = part.as_deref().unwrap_or(bytes);
-        for l in loaded {
-            let slot = l.slot;
-            let same = slot.form.name() == form.name();
-            if !same && !slot.form.packs() {
-                let (form, into) = (form.name(), slot.form.name());
-                return Err(Error::WeightInto { weight, form, into });
+            };
+            let slice_bytes = part.as_deref().unwrap_or(bytes);
+            for l in &loaded {
+                let slot = l.slot;
+                let same = slot.form.name() == form.name();
+                if !same && !slot.form.packs() {
+                    let (form, into) = (form.name(), slot.form.name());
+                    return Err(Error::WeightInto { weight, form, into });
+                }
+                if !whole && !fits_slot(*form, slot, slice_bytes) {
+                    let form = form.name();
+                    return Err(Error::WeightSize { weight, form });
+                }
             }
-            if !whole && form.bytes(slot.len) != bytes.len() {
-                let form = form.name();
-                return Err(Error::WeightSize { weight, form });
+            for l in loaded {
+                let slot = l.slot;
+                if slot.form.name() == form.name() {
+                    self.upload_weight(weight, slot, slice_bytes)?;
+                    continue;
+                }
+                let floats = form.unpack_all(slice_bytes);
+                self.write(slot, Tensor::f32(vec![slot.len], floats).view())?;
             }
-            if same {
-                self.upload_weight(weight, slot, bytes)?;
-                continue;
-            }
-            let floats = form.unpack_all(bytes);
-            self.write(slot, Tensor::f32(vec![slot.len], floats).view())?;
+        }
+        if has_extra {
+            load_extra_packed(self, weight, *form, bytes)?;
         }
         Ok(())
     }
 
     /// Uploads one weight already in its form's bytes.
     fn load_packed(&mut self, weight: u32, bytes: &[u8]) -> Result<(), Error> {
+        self.check_ready()?;
         let slots: Vec<Slot> = (self.plan().weights.iter())
             .filter(|l| l.weight == weight)
             .map(|l| l.slot)
             .collect();
-        for slot in slots {
-            if slot.form.bytes(slot.len) != bytes.len() {
+        for slot in &slots {
+            if !fits_slot(slot.form, *slot, bytes) {
                 return Err(Error::WeightSize {
                     weight,
                     form: slot.form.name(),
                 });
             }
+        }
+        for slot in slots {
             self.upload_weight(weight, slot, bytes)?;
         }
         Ok(())
     }
 
+    /// Fails when an incomplete replan left this runner inconsistent.
+    fn check_ready(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// A plain slot copies. Any other packs through its form.
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
+        self.check_ready()?;
         let plain = slot.form.block() == 1
             && src.dtype() == slot.form.dtype()
             && slot.form.bytes(1) == src.dtype().bytes();
@@ -405,6 +518,7 @@ pub trait Run {
 
     /// The slot's values on the host, as one row.
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
+        self.check_ready()?;
         if !slot.form.narrow() {
             return Ok(self.held().view(slot).to_tensor()?);
         }
@@ -413,6 +527,7 @@ pub trait Run {
     }
 
     fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
+        self.check_ready()?;
         Ok(self.held().view(slot).to_u32()?)
     }
 
@@ -424,26 +539,43 @@ pub trait Run {
 
     /// Uploads one graph weight, or this rank's slice.
     fn load(&mut self, weight: u32, data: View) -> Result<(), Error> {
+        self.check_ready()?;
         let split = |l: &Loaded| l.weight == weight && l.part.is_some();
         if self.plan().weights.iter().any(split) {
             let (form, why) = ("floats", "a split weight takes its file");
             return Err(Error::WeightParts { weight, form, why });
         }
-        let data = self.share(weight, data)?;
+        let cut = self.share(weight, data.clone())?;
         let slots: Vec<Slot> = (self.plan().weights.iter())
             .filter(|l| l.weight == weight)
             .map(|l| l.slot)
             .collect();
         for slot in slots {
-            if slot.len != data.len() {
+            if slot.len != cut.len() {
                 return Err(Error::WeightLen(weight));
             }
-            self.write(slot, data.clone())?;
+            self.write(slot, cut.clone())?;
+        }
+        let extra: Vec<Loaded> = (self.base().extra_weights.iter())
+            .filter(|l| l.weight == weight)
+            .copied()
+            .collect();
+        for l in extra {
+            if l.part.is_some() {
+                let (form, why) = ("floats", "a split weight takes its file");
+                return Err(Error::WeightParts { weight, form, why });
+            }
+            if l.slot.len != data.len() {
+                return Err(Error::WeightLen(weight));
+            }
+            let packed = l.slot.form.pack(&data.to_f32()?);
+            self.held_mut().upload_held(weight, None, &packed)?;
         }
         Ok(())
     }
 
     fn feed(&mut self, inputs: &[View]) -> Result<(), Error> {
+        self.check_ready()?;
         let slots = self.plan().inputs.clone();
         if inputs.len() != slots.len() {
             return Err(Error::InputCount);
@@ -474,6 +606,19 @@ pub trait Run {
     }
 }
 
+/// Whether `bytes` match `slot`'s form and packed shape.
+fn fits_slot(form: &dyn Load, slot: Slot, bytes: &[u8]) -> bool {
+    let (axes, dims) = slot.axes();
+    form.fits_shape(&axes[..dims], bytes)
+}
+
+/// Whether `bytes` match the whole unsliced weight for `slot`.
+fn fits_whole(form: &dyn Load, slot: Slot, share: Share, bytes: &[u8]) -> bool {
+    share
+        .whole_axes(slot)
+        .is_some_and(|(axes, dims)| form.fits_shape(&axes[..dims], bytes))
+}
+
 /// Reads a file's bytes into slots of its form.
 fn filed<R: Run + ?Sized>(
     r: &mut R,
@@ -481,6 +626,9 @@ fn filed<R: Run + ?Sized>(
     form: &dyn Load,
     file: &dyn Filed,
 ) -> Result<bool, Error> {
+    if form.checks_bytes() {
+        return Ok(false);
+    }
     let loaded: Vec<Loaded> = (r.plan().weights.iter())
         .filter(|l| l.weight == weight)
         .copied()
@@ -488,7 +636,7 @@ fn filed<R: Run + ?Sized>(
     let plain = |l: &Loaded| {
         let slot = l.slot;
         let whole = l.part.is_none() && l.share.is_none();
-        whole && slot.form.name() == form.name() && slot.bytes() == file.bytes()
+        whole && slot.form.name() == form.name() && form.fits_size(slot.len, file.bytes())
     };
     let Some((first, rest)) = loaded.split_first() else {
         return Ok(true);
@@ -500,14 +648,15 @@ fn filed<R: Run + ?Sized>(
     let Some(into) = r.held_mut().mapped_slot(first.slot) else {
         return Ok(false);
     };
-    file.read(into, reads)
+    let len = file.bytes();
+    file.read(&mut into[..len], reads)
         .map_err(|e| Error::WeightRead(weight, e))?;
     if rest.is_empty() {
         return Ok(true);
     }
     let bytes = r.held().bytes(first.slot)?;
     for l in rest {
-        r.held_mut().upload(l.slot, &bytes)?;
+        r.held_mut().upload(l.slot, &bytes[..len])?;
     }
     Ok(true)
 }
@@ -538,6 +687,66 @@ fn unpacked<R: Run + ?Sized>(
     Ok(())
 }
 
+/// Uploads whole bytes into staged alternate-plan slots for `weight`.
+fn load_extra_packed<R: Run + ?Sized>(
+    r: &mut R,
+    weight: u32,
+    form: &'static dyn Load,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let extra: Vec<Loaded> = (r.base().extra_weights.iter())
+        .filter(|l| l.weight == weight)
+        .copied()
+        .collect();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    if extra.iter().any(|l| l.part.is_some()) {
+        let what = |why: &'static str| Error::WeightParts {
+            weight,
+            form: form.name(),
+            why,
+        };
+        let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
+        let codes = form.codes().ok_or_else(|| what("no codes"))?;
+        for l in extra {
+            let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
+            let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
+            let data = &split[at];
+            if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
+                let form = into.name();
+                return Err(Error::WeightSize { weight, form });
+            }
+            r.held_mut().upload_held(weight, l.part, data)?;
+        }
+        return Ok(());
+    }
+    for l in extra {
+        let slot = l.slot;
+        let same = slot.form.name() == form.name();
+        if !same && !slot.form.packs() {
+            let (form, into) = (form.name(), slot.form.name());
+            return Err(Error::WeightInto { weight, form, into });
+        }
+        if same {
+            if form.bytes(slot.len) != bytes.len() {
+                let form = form.name();
+                return Err(Error::WeightSize { weight, form });
+            }
+            r.held_mut().upload_held(weight, None, bytes)?;
+            continue;
+        }
+        let floats = form.unpack_all(bytes);
+        if floats.len() != slot.len {
+            let form = form.name();
+            return Err(Error::WeightSize { weight, form });
+        }
+        let packed = slot.form.pack(&floats);
+        r.held_mut().upload_held(weight, None, &packed)?;
+    }
+    Ok(())
+}
+
 /// A file stored whole, split into its parts' slots.
 fn parts<R: Run + ?Sized>(
     r: &mut R,
@@ -558,11 +767,11 @@ fn parts<R: Run + ?Sized>(
         let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
         let data = match l.share {
             Some(share) => share
-                .of(into, &split[at])
+                .slice(into, &split[at], l.slot.len)
                 .ok_or_else(|| what("an uneven cut"))?,
             None => split[at].clone(),
         };
-        if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
+        if !fits_slot(into, l.slot, &data) || l.slot.form.name() != into.name() {
             let form = into.name();
             return Err(Error::WeightSize { weight, form });
         }

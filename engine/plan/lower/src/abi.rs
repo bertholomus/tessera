@@ -2,9 +2,11 @@
 
 use crate::extent::Extent;
 use crate::plan::{Slot, Step};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tessera_codegen::hash;
 use tessera_codegen::ir::{Body, Param};
-use tessera_codegen::{Dialect, hash};
-use tessera_engine_settings::ByBackend;
+use tessera_engine_settings::{Backend, ByBackend};
 use tessera_graph::DimName;
 
 /// One kernel argument, in the order its source declares.
@@ -198,10 +200,41 @@ pub enum Source {
 }
 
 impl Source {
+    /// Hand-written text for one backend.
+    pub fn only(backend: Backend, text: &'static str, entry: &'static str) -> Source {
+        Source::Fixed {
+            text: ByBackend::only(backend, text),
+            entry,
+        }
+    }
+
+    /// Hand-written Metal text.
+    pub fn metal(text: &'static str, entry: &'static str) -> Source {
+        Source::only(Backend::Metal, text, entry)
+    }
+
+    /// Hand-written CUDA text.
+    pub fn cuda(text: &'static str, entry: &'static str) -> Source {
+        Source::only(Backend::Cuda, text, entry)
+    }
+
+    /// Hand-written ROCm text.
+    pub fn rocm(text: &'static str, entry: &'static str) -> Source {
+        Source::only(Backend::Rocm, text, entry)
+    }
+
     /// A tree under its own entry name.
     pub fn named(mut body: Body, entry: impl Into<String>) -> Source {
         body.entry = entry.into();
         Source::Made(body)
+    }
+
+    /// The kernel's entry symbol name.
+    pub fn entry(&self) -> &str {
+        match self {
+            Source::Fixed { entry, .. } => entry,
+            Source::Made(body) => &body.entry,
+        }
     }
 
     /// Changes whenever the kernel's text does.
@@ -210,7 +243,50 @@ impl Source {
             Source::Fixed { text, entry } => {
                 (text.0.iter().chain([entry])).fold(0, |h: u64, text| h.rotate_left(1) ^ hash(text))
             }
-            Source::Made(body) => hash(&body.text().render(Dialect::Cuda)),
+            Source::Made(body) => body.hash(),
         }
     }
+}
+
+type PrefixedCache = Mutex<HashMap<(usize, usize, String), &'static str>>;
+
+/// Returns `base` prefixed with `prefix`, cached once per pair.
+pub fn prefixed(prefix: &str, base: &'static str) -> &'static str {
+    if prefix.is_empty() {
+        return base;
+    }
+    static CACHE: OnceLock<PrefixedCache> = OnceLock::new();
+    let map = CACHE.get_or_init(Mutex::default);
+    let key = (base.as_ptr() as usize, base.len(), prefix.to_owned());
+    let mut guard = map.lock().expect("prefixed sources");
+    if let Some(&cached) = guard.get(&key) {
+        return cached;
+    }
+    let leaked: &'static str = Box::leak(format!("{prefix}{base}").into_boxed_str());
+    guard.insert(key, leaked);
+    leaked
+}
+
+/// Formats `#define` lines terminated by `#line 1`.
+pub fn define_prefix<'a>(
+    defs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (name, value) in defs {
+        let valid_name = !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !name.as_bytes()[0].is_ascii_digit();
+        if !valid_name {
+            return Err(format!("invalid define name `{name}`"));
+        }
+        if value.is_empty() || value.contains(['\n', '\r', '\0']) {
+            return Err(format!("invalid define value for `{name}`"));
+        }
+        let _ = writeln!(out, "#define {name} {value}");
+    }
+    if !out.is_empty() {
+        out.push_str("#line 1\n");
+    }
+    Ok(out)
 }
