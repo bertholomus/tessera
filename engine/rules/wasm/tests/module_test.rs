@@ -618,6 +618,7 @@ fn guest(
         }],
         graph: false,
         files,
+        knobs: vec![],
     };
     let rows = Count::Dim {
         dim: "Rows".into(),
@@ -633,6 +634,7 @@ fn guest(
         guess: 1e-15,
         writes: None,
         resident: None,
+        defines: vec![],
     };
     let bytes = module(&json!(manifest), &json!([offer]), "");
     Ok(tessera_wasm::load(&bytes)?[0])
@@ -755,4 +757,120 @@ fn ask_carries_config() {
     let cfg = base.configured(r#"{"hidden": 64}"#);
     let with = lower(&graph(false), 0, &[(Rows, 4)], &cfg).unwrap();
     assert_eq!(rules(&with), ["wasm_matmul"]);
+}
+
+/// Dumps one rejected offer and returns the recorded `error`.
+fn dump_offer_error(site: &str, g: &Graph, offer: Value) -> String {
+    let dir = tessera_testkit::scratch(&format!("wasm-err-{site}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dump = dir.join("sites.jsonl");
+    let bytes = module(&manifest(ABI, site), &offer, "");
+    let trace = tessera_wasm::Trace {
+        dump: Some(dump.clone()),
+        favor: None,
+    };
+    let loaded = tessera_wasm::Module::open_with(&bytes, trace).unwrap();
+    let device = compiling().adding(loaded.rules[0]);
+    let _ = lower(g, 0, &[(Rows, 4)], &device).unwrap();
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    first["error"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn bad_offers_pinpoint_reason() {
+    let mut bad_kernel = matmul();
+    bad_kernel["kernel"] = json!("missing_gemm");
+    let err = dump_offer_error("matmul", &graph(false), json!([bad_kernel]));
+    assert!(
+        err.contains("missing_gemm") && err.contains("wasm_gemm"),
+        "{err}"
+    );
+
+    let mut bad_read = matmul();
+    bad_read["reads"] = json!([0, 9]);
+    let err = dump_offer_error("matmul", &graph(false), json!([bad_read]));
+    assert!(
+        err.contains("read index 9") && err.contains("2 inputs"),
+        "{err}"
+    );
+
+    let mut bad_draft = act(json!({"draft": 3}), 32);
+    bad_draft["len"] = json!(128);
+    let err = dump_offer_error("mlp", &graph(true), json!([matmul(), bad_draft]));
+    assert!(
+        err.contains("draft index 3") && err.contains("1 earlier drafts"),
+        "{err}"
+    );
+
+    let mut dup_a = matmul();
+    let mut dup_b = act(json!({"draft": 0}), 32);
+    (dup_a["writes"], dup_b["writes"]) = (json!(0), json!(0));
+    let err = dump_offer_error("layer", &layer(), json!([dup_a, dup_b]));
+    assert!(err.contains("output 0 written more than once"), "{err}");
+
+    let sharded = shard(&split_layer(), &Parts::even(2))
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let sum_kernels = json!([
+        {"name": "wasm_gemm", "entry": "gemm", "metal": GEMM_METAL, "cuda": GEMM_CUDA},
+        {"name": "wasm_act", "entry": "act", "metal": ACT_METAL, "cuda": ACT_CUDA},
+        {"name": "wasm_add", "entry": "add", "metal": ADD_METAL, "cuda": ADD_CUDA},
+    ]);
+    let add = json!({
+        "kernel": "wasm_add", "reads": [0, {"draft": 3}], "len": 256,
+        "counts": [{"dim": "Rows", "mul": 64}], "shape": {"line": 256},
+        "work": 256, "guess": 1e-15,
+    });
+    let mut bad_down = gemm(json!([{"draft": 1}, 2]), 64, 16);
+    bad_down["len"] = json!(128);
+    let sum_offers = json!([
+        gemm(json!([0, 1]), 16, 64),
+        act(json!({"draft": 0}), 16),
+        bad_down,
+        {"all_reduce": 2},
+        add,
+    ]);
+    let dir = tessera_testkit::scratch(&format!("wasm-err-sum-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dump = dir.join("sites.jsonl");
+    let bytes = module(&declare(ABI, "layer", sum_kernels), &sum_offers, "");
+    let trace = tessera_wasm::Trace {
+        dump: Some(dump.clone()),
+        favor: None,
+    };
+    let loaded = tessera_wasm::Module::open_with(&bytes, trace).unwrap();
+    let device = compiling()
+        .adding(loaded.rules[0])
+        .zoned(Cluster::two("a", "b"))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let _ = lower(&sharded, 0, &[(Rows, 4)], &device).unwrap();
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let err = first["error"].as_str().unwrap();
+    assert!(err.contains("all_reduce #0 length 128"), "{err}");
+}
+
+#[test]
+fn module_knob_defines() {
+    let mut man = manifest(ABI, "matmul");
+    man["knobs"] = json!([{"kernel": "wasm_matmul", "name": "tile", "least": 8, "most": 64}]);
+    let (off0, mut off1) = (matmul(), matmul());
+    off1["defines"] = json!([["TILE", "16"]]);
+    let m0 = tessera_wasm::load(&module(&man, &json!([off0]), "")).unwrap()[0];
+    let m1 = tessera_wasm::load(&module(&man, &json!([off1]), "")).unwrap()[0];
+    assert!(tessera_lower::find_knob("wasm_matmul", "tile").is_some());
+    let (d0, mut d1) = (compiling().adding(m0), compiling().adding(m1));
+    d1.knobs.parse("wasm_matmul:tile=16").unwrap();
+    let p0 = lower(&graph(false), 0, &[(Rows, 4)], &d0).unwrap();
+    let p1 = lower(&graph(false), 0, &[(Rows, 4)], &d1).unwrap();
+    assert_ne!(p0.steps[0].kernel.identity(), p1.steps[0].kernel.identity());
+    let Source::Fixed { text, .. } = p1.steps[0].kernel.source() else {
+        panic!("expected fixed source");
+    };
+    assert!(text[Backend::Cuda].contains("#define TILE 16"));
 }

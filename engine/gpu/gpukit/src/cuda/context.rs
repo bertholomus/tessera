@@ -19,23 +19,20 @@ use super::driver::{
 use crate::api::{self, Api, Call, Handle};
 use crate::backend::Backend;
 use crate::cache;
-use crate::platform::{self, Asked, Platform};
+use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
 
 pub use crate::api::ContextConfig;
 
 /// A CUDA context plus a cache of loaded modules.
 pub type Context = api::Context<Driver>;
-pub type Module = api::Module<Driver>;
 pub type Kernel = api::Kernel<Driver>;
-pub type Graph = api::Graph<Driver>;
 
 /// Driver context, capabilities and carveout state.
 pub struct Own {
     raw: CUcontext,
     device: c_int,
     compute_capability: (i32, i32),
-    limits: Limits,
     platform: Platform,
     attic: Mutex<crate::attic::Session>,
     attic_live: AtomicUsize,
@@ -78,6 +75,7 @@ impl Context {
             group_threads: attr(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)? as usize,
             compiler: true,
             pdl: false,
+            msl_bfloat: false,
         };
         let version = driver.int("cuDriverGetVersion", |v| unsafe {
             (driver.cu_driver_get_version)(v)
@@ -94,19 +92,17 @@ impl Context {
             driver: version.map(|v| format!("{}.{}", v / 1000, (v % 1000) / 10))?,
             limits,
             units: attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
-            bandwidth: platform::bandwidth(
+            bandwidth: api::bandwidth(
                 attr(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?,
                 attr(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?,
             ),
             integrated,
-            memory: platform::device_memory(total as u64, integrated),
+            memory: api::device_memory(total as u64, integrated),
         });
         let own = Own {
             raw,
             device,
             compute_capability: (major, minor),
-            // The table says whether launches may overlap.
-            limits: platform.limits,
             platform,
             attic: Mutex::new(crate::attic::Session::default()),
             attic_live: AtomicUsize::new(0),
@@ -122,11 +118,6 @@ impl Context {
         Ok(Self::made(driver, own, device, name, numa))
     }
 
-    /// Lanes, group memory and group size, from the device.
-    pub fn limits(&self) -> Limits {
-        self.own().limits
-    }
-
     /// The device as asked, with its table row.
     pub fn platform(&self) -> Platform {
         self.own().platform.clone()
@@ -135,10 +126,6 @@ impl Context {
     /// (major, minor), e.g. (12, 1) for sm_121.
     pub fn compute_capability(&self) -> (i32, i32) {
         self.own().compute_capability
-    }
-
-    pub fn driver(&self) -> &'static Driver {
-        self.api()
     }
 }
 
@@ -330,15 +317,13 @@ impl Api for Driver {
         self.check(code, "cuMemcpyDtoH")
     }
 
-    fn upload_async(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        let stream = std::ptr::null_mut();
+    fn upload_async(&self, ptr: u64, bytes: &[u8], stream: Handle) -> Result<(), Error> {
         let code =
             unsafe { (self.cu_memcpy_htod_async)(ptr, bytes.as_ptr().cast(), bytes.len(), stream) };
         self.check(code, "cuMemcpyHtoDAsync")
     }
 
-    fn download_async(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        let stream = std::ptr::null_mut();
+    fn download_async(&self, ptr: u64, bytes: &mut [u8], stream: Handle) -> Result<(), Error> {
         let code = unsafe {
             (self.cu_memcpy_dtoh_async)(bytes.as_mut_ptr().cast(), ptr, bytes.len(), stream)
         };
@@ -351,15 +336,58 @@ impl Api for Driver {
         self.check(code, "cuMemcpyDtoDAsync")
     }
 
-    fn compile(ctx: &Context, source: &str) -> Result<Vec<u8>, Error> {
-        let (major, minor) = ctx.compute_capability();
-        // Blackwell architecture-specific PTX (e.g., block-scaled MXFP8 MMA).
-        let suffix = if major >= 12 { "a" } else { "" };
-        let arch = format!("compute_{major}{minor}{suffix}");
-        let gpu_arch = format!("--gpu-architecture={arch}");
-        let base = [gpu_arch.as_str(), "--std=c++17", "--diag-suppress=177"];
-        cache::current().load_or("cuda", &arch, "ptx", &base, source, |opts| {
-            driver::NVRTC.compile(source, opts)
-        })
+    fn compile(ctx: &Context, name: &str, source: &str) -> Result<Vec<u8>, Error> {
+        Self::compile_with(ctx, name, source, &[])
     }
+
+    fn compile_with(
+        ctx: &Context,
+        name: &str,
+        source: &str,
+        flags: &[&str],
+    ) -> Result<Vec<u8>, Error> {
+        let (major, minor) = ctx.compute_capability();
+        compile_ptx_with(&format!("sm_{major}{minor}"), name, source, flags)
+    }
+}
+
+/// Normalizes a target string to `compute_XY[a|f]` for NVRTC.
+pub(super) fn compute_arch(target: &str) -> Result<String, Error> {
+    let (major, minor, suffix) = crate::backend::cuda_arch(target)?;
+    Ok(format!("compute_{major}{minor}{suffix}"))
+}
+
+/// Reports the loaded NVRTC `(major, minor)` version, if present.
+pub fn nvrtc_version() -> Option<(i32, i32)> {
+    driver::NVRTC.version()
+}
+
+/// Compiles CUDA `source` to PTX with extra NVRTC flags.
+pub fn compile_ptx_with(
+    target: &str,
+    name: &str,
+    source: &str,
+    extra: &[&str],
+) -> Result<Vec<u8>, Error> {
+    let arch = compute_arch(target)?;
+    let gpu_arch = format!("--gpu-architecture={arch}");
+    let mut opts = vec![gpu_arch.as_str(), "--std=c++17", "--diag-suppress=177"];
+    opts.extend_from_slice(extra);
+    let compiler = driver::NVRTC.version_tag();
+    let unit = match name.is_empty() {
+        true => "kernel.cu".into(),
+        false if name.contains('.') => name.to_string(),
+        false => format!("{name}.cu"),
+    };
+    let key = cache::CacheKey {
+        backend: "cuda",
+        compiler: &compiler,
+        arch: &arch,
+        unit: &unit,
+        base: &opts,
+        source,
+    };
+    cache::current().load_or(key, "ptx", |opts| {
+        driver::NVRTC.compile(&unit, source, opts)
+    })
 }

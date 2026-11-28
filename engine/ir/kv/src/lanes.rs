@@ -1,36 +1,41 @@
 //! Host page tables and two-tier sparse KV mapping.
 
 use crate::Error;
-use std::collections::VecDeque;
+use crate::flight::{Flights, Move};
+use crate::tiering::{EVICT_COLD, Load, Room, Spot, Tiering};
 use std::ops::Range;
 
 /// Page-table bit selecting pinned host RAM (`TIER_HOST = 1` in `kept.h`).
 const TIER_HOST_BIT: u32 = 1 << 30;
 
-/// Minimum pages demoted per batch when VRAM runs low.
-const DEMOTE_BATCH: usize = 256;
-/// Maximum hot host pages promoted per step.
-const PROMOTE_HOT_BATCH: usize = 256;
-
-/// Eviction priority levels for `TIER_HOST` (lowest demotes first).
-pub const EVICT_COLD: u8 = 0;
-pub const EVICT_MIDDLE: u8 = 1;
-pub const EVICT_HOT: u8 = 2;
-pub const EVICT_SHARED: u8 = 3;
-pub const EVICT_PINNED: u8 = 4;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loc {
     Vram(u32),
     Host(u32),
+    /// Reads use this VRAM page while it copies out.
+    Leaving(u32),
 }
 
 impl Loc {
     fn entry(self) -> u32 {
         match self {
-            Self::Vram(p) => p,
+            Self::Vram(p) | Self::Leaving(p) => p,
             Self::Host(p) => TIER_HOST_BIT | p,
         }
+    }
+}
+
+/// Levels of the VRAM pages outside `busy` that may leave.
+fn levels<'a>(
+    loc: &'a [Option<Loc>],
+    busy: [&'a [u32]; 2],
+    priority: &'a [u8],
+) -> impl Fn(u32) -> Option<u8> + 'a {
+    move |p| match loc.get(p as usize).copied().flatten() {
+        Some(Loc::Vram(_)) if !busy.iter().any(|b| b.contains(&p)) => {
+            Some(priority.get(p as usize).copied().unwrap_or(EVICT_COLD))
+        }
+        _ => None,
     }
 }
 
@@ -39,18 +44,25 @@ struct TierMap {
     loc: Vec<Option<Loc>>,
     vram_free: Vec<u32>,
     host_free: Vec<u32>,
-    order: VecDeque<u32>,
+    flights: Flights,
+    policy: Box<dyn Tiering>,
     vram_cap: usize,
     host_cap: usize,
 }
 
 impl TierMap {
-    fn new(index_pages: usize, vram_pages: usize, host_pages: usize) -> Self {
+    fn new(
+        index_pages: usize,
+        vram_pages: usize,
+        host_pages: usize,
+        policy: Box<dyn Tiering>,
+    ) -> Self {
         Self {
             loc: vec![None; index_pages],
             vram_free: (0..vram_pages as u32).rev().collect(),
             host_free: (0..host_pages as u32).rev().collect(),
-            order: VecDeque::with_capacity(vram_pages),
+            flights: Flights::default(),
+            policy,
             vram_cap: vram_pages,
             host_cap: host_pages,
         }
@@ -60,29 +72,21 @@ impl TierMap {
         self.loc.fill(None);
         self.vram_free = (0..self.vram_cap as u32).rev().collect();
         self.host_free = (0..self.host_cap as u32).rev().collect();
-        self.order.clear();
+        self.flights = Flights::default();
+        self.policy.clear();
     }
 
     fn release(&mut self, freed: &[u32]) {
-        if freed.is_empty() {
-            return;
-        }
         for &p in freed {
             if let Some(loc) = self.loc.get_mut(p as usize).and_then(Option::take) {
                 match loc {
                     Loc::Vram(v) => self.vram_free.push(v),
                     Loc::Host(h) => self.host_free.push(h),
+                    Loc::Leaving(_) => self.flights.free(p),
                 }
             }
         }
-        self.retain_vram();
-    }
-
-    /// Drops order entries for pages no longer in VRAM.
-    fn retain_vram(&mut self) {
-        let loc = &self.loc;
-        self.order
-            .retain(|&p| matches!(loc.get(p as usize).copied().flatten(), Some(Loc::Vram(_))));
+        self.policy.freed(freed);
     }
 
     fn at(&self, p: u32) -> Option<Loc> {
@@ -93,114 +97,58 @@ impl TierMap {
         self.at(p).map_or(0, Loc::entry)
     }
 
-    fn pick_victims(
+    /// Moves each copied page to its host page.
+    fn land<E: From<Error>>(
         &mut self,
-        short: usize,
-        want: usize,
-        write_pages: &[u32],
-        fresh: &[u32],
-        priority: &[u8],
-    ) -> Vec<(u32, u32)> {
-        self.retain_vram();
-        let hot_cap = short.min(self.host_free.len());
-        let mut victims: Vec<(u32, u32)> = Vec::with_capacity(want);
-        let mut taken = vec![false; self.loc.len()];
-        for class in [EVICT_COLD, EVICT_MIDDLE, EVICT_HOT, EVICT_SHARED] {
-            if class > EVICT_COLD && victims.len() >= hot_cap {
-                break;
-            }
-            let target = if class < EVICT_HOT { want } else { hot_cap };
-            if victims.len() >= target {
-                continue;
-            }
-            for &p in &self.order {
-                if victims.len() >= target {
-                    break;
-                }
-                let idx = p as usize;
-                if taken[idx] || write_pages.contains(&p) || fresh.contains(&p) {
-                    continue;
-                }
-                let pr = priority.get(idx).copied().unwrap_or(EVICT_COLD);
-                if pr != class {
-                    continue;
-                }
-                if let Some(Loc::Vram(v)) = self.loc[idx] {
-                    taken[idx] = true;
-                    victims.push((p, v));
-                }
+        move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if self.flights.is_empty() {
+            return Ok(false);
+        }
+        move_pages(Move::Settle, &[])?;
+        for leaving in self.flights.land() {
+            self.vram_free.push(leaving.vram);
+            match leaving.live {
+                true => self.loc[leaving.page as usize] = Some(Loc::Host(leaving.host)),
+                false => self.host_free.push(leaving.host),
             }
         }
-        if !victims.is_empty() {
-            self.order.retain(|&p| !taken[p as usize]);
-        }
-        victims
+        Ok(true)
     }
 
-    fn pick_hot_promotes(
-        &self,
-        req_need: usize,
-        write_pages: &[u32],
-        fresh: &[u32],
-        priority: &[u8],
-        to_promote: &mut Vec<(u32, u32)>,
-    ) {
-        let mut cold_vram = 0usize;
-        let mut hot_vram = 0usize;
-        for &p in &self.order {
-            let idx = p as usize;
-            if !matches!(self.at(p), Some(Loc::Vram(_))) {
-                continue;
-            }
-            if write_pages.contains(&p) || fresh.contains(&p) {
-                continue;
-            }
-            let pr = priority.get(idx).copied().unwrap_or(EVICT_COLD);
-            if pr < EVICT_HOT {
-                cold_vram += 1;
-            } else if pr == EVICT_HOT {
-                hot_vram += 1;
+    /// The policy's victims among VRAM pages outside `busy`.
+    fn victims(&mut self, short: usize, busy: [&[u32]; 2], priority: &[u8]) -> Vec<u32> {
+        let level = levels(&self.loc, busy, priority);
+        self.policy.victims(short, self.host_free.len(), &level)
+    }
+
+    /// Starts demotes of `picked` pages beside the next step.
+    fn depart<E: From<Error>>(
+        &mut self,
+        picked: Vec<u32>,
+        move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let mut left = Vec::with_capacity(picked.len());
+        let mut pairs = Vec::with_capacity(picked.len());
+        for p in picked {
+            if let Some(Loc::Vram(v)) = self.at(p)
+                && let Some(h) = self.host_free.pop()
+            {
+                left.push(p);
+                pairs.push((v, h));
             }
         }
-        let mut spare_hot = (self.vram_free.len() + cold_vram).saturating_sub(req_need);
-        let mut spare_shared =
-            (self.vram_free.len() + cold_vram + hot_vram).saturating_sub(req_need);
-        let req_evict = req_need.saturating_sub(self.vram_free.len());
-        let max_evict = self.host_free.len().saturating_sub(req_evict);
-        let mut budget =
-            (self.vram_free.len().saturating_sub(req_need) + max_evict).min(PROMOTE_HOT_BATCH);
-        for target_pr in [EVICT_SHARED, EVICT_HOT] {
-            for (idx, loc) in self.loc.iter().enumerate() {
-                if budget == 0 {
-                    return;
-                }
-                let Some(Loc::Host(h)) = *loc else {
-                    continue;
-                };
-                if priority.get(idx).copied().unwrap_or(EVICT_COLD) != target_pr {
-                    continue;
-                }
-                let p = idx as u32;
-                if to_promote.iter().any(|&(q, _)| q == p) {
-                    continue;
-                }
-                if target_pr == EVICT_SHARED {
-                    if spare_shared == 0 {
-                        break;
-                    }
-                    spare_shared -= 1;
-                    spare_hot = spare_hot.saturating_sub(1);
-                } else {
-                    if spare_hot == 0 {
-                        return;
-                    }
-                    spare_hot -= 1;
-                    spare_shared = spare_shared.saturating_sub(1);
-                }
-                budget -= 1;
-                to_promote.push((p, h));
-            }
+        if pairs.is_empty() {
+            return Ok(());
         }
+        if !move_pages(Move::Depart, &pairs)? {
+            return Err(Error::TierFull.into());
+        }
+        for (&p, &(v, h)) in left.iter().zip(&pairs) {
+            self.loc[p as usize] = Some(Loc::Leaving(v));
+            self.flights.depart(p, v, h);
+        }
+        Ok(())
     }
 
     fn ensure_vram<E: From<Error>>(
@@ -208,8 +156,9 @@ impl TierMap {
         alloc_pages: &[u32],
         write_pages: &[u32],
         priority: &[u8],
-        move_pages: &mut impl FnMut(bool, &[(u32, u32)]) -> Result<bool, E>,
+        move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, E>,
     ) -> Result<bool, E> {
+        let mut moved = self.land(move_pages)?;
         let mut fresh = Vec::new();
         let mut to_promote = Vec::new();
         for &p in alloc_pages.iter().chain(write_pages) {
@@ -224,17 +173,40 @@ impl TierMap {
                 to_promote.push((p, h));
             }
         }
-        let req_need = fresh.len() + to_promote.len();
-        self.pick_hot_promotes(req_need, write_pages, &fresh, priority, &mut to_promote);
-        let need = fresh.len() + to_promote.len();
-        if need == 0 {
-            return Ok(false);
+        let keep = self.policy.reserve(fresh.len() + to_promote.len());
+        let rank = |p: u32| priority.get(p as usize).copied().unwrap_or(EVICT_COLD);
+        let mut host = Vec::new();
+        for (idx, at) in self.loc.iter().enumerate() {
+            let p = idx as u32;
+            if matches!(at, Some(Loc::Host(_))) && !write_pages.contains(&p) {
+                host.push((p, rank(p)));
+            }
         }
-        let mut moved = false;
+        // Promoted pages leave the reserve free.
+        let room = Room {
+            need: fresh.len() + to_promote.len() + keep,
+            vram_free: self.vram_free.len(),
+            host_free: self.host_free.len(),
+        };
+        let promoted = {
+            let level = levels(&self.loc, [write_pages, &[]], priority);
+            self.policy.promotes(room, &level, &host)
+        };
+        for p in promoted {
+            if let Some(Loc::Host(h)) = self.at(p) {
+                to_promote.push((p, h));
+            }
+        }
+        let need = fresh.len() + to_promote.len();
         if self.vram_free.len() < need {
             let short = need - self.vram_free.len();
-            let want = short.max(DEMOTE_BATCH).min(self.host_free.len());
-            let victims = self.pick_victims(short, want, write_pages, &fresh, priority);
+            let picked = self.victims(short, [write_pages, &[]], priority);
+            let mut victims = Vec::with_capacity(picked.len());
+            for p in picked {
+                if let Some(Loc::Vram(v)) = self.at(p) {
+                    victims.push((p, v));
+                }
+            }
             if self.vram_free.len() + victims.len() < need {
                 return Err(Error::TierFull.into());
             }
@@ -244,7 +216,7 @@ impl TierMap {
                     let h = self.host_free.pop().ok_or(Error::TierFull)?;
                     pairs.push((v, h));
                 }
-                if !move_pages(false, &pairs)? {
+                if !move_pages(Move::Demote, &pairs)? {
                     return Err(Error::TierFull.into());
                 }
                 for (&(p, v), &(_, h)) in victims.iter().zip(&pairs) {
@@ -257,7 +229,7 @@ impl TierMap {
         for p in fresh {
             let v = self.vram_free.pop().ok_or(Error::TierFull)?;
             self.loc[p as usize] = Some(Loc::Vram(v));
-            self.order.push_back(p);
+            self.policy.placed(p);
         }
         if !to_promote.is_empty() {
             let mut pairs = Vec::with_capacity(to_promote.len());
@@ -265,16 +237,25 @@ impl TierMap {
                 let v = self.vram_free.pop().ok_or(Error::TierFull)?;
                 pairs.push((v, h));
             }
-            if !move_pages(true, &pairs)? {
+            if !move_pages(Move::Promote, &pairs)? {
                 return Err(Error::TierFull.into());
             }
-            for (&(p, h), &(v, _)) in to_promote.iter().zip(&pairs) {
+            for (&(p, _), &(v, _)) in to_promote.iter().zip(&pairs) {
                 self.loc[p as usize] = Some(Loc::Vram(v));
-                self.host_free.push(h);
-                self.order.push_back(p);
+                self.policy.placed(p);
             }
             moved = true;
         }
+        let short = keep.saturating_sub(self.vram_free.len());
+        if short > 0 {
+            // This step uses its new and promoted pages.
+            let mut placed = alloc_pages.to_vec();
+            placed.extend(to_promote.iter().map(|&(p, _)| p));
+            let picked = self.victims(short, [write_pages, &placed], priority);
+            self.depart(picked, move_pages)?;
+        }
+        // Slower ranks still read the promoted host pages.
+        self.host_free.extend(to_promote.iter().map(|&(_, h)| h));
         Ok(moved)
     }
 }
@@ -403,7 +384,7 @@ impl Lanes {
     /// Page table for `slots`, backed by `pool` physical pages.
     pub fn new(page: usize, entries: usize, slots: usize, pool: usize) -> Self {
         let pool = pool.max(1);
-        let table = match pool < entries {
+        let table = match slots > 1 && pool < entries {
             true => vec![0; entries],
             false => (0..entries as u32).collect(),
         };
@@ -442,11 +423,22 @@ impl Lanes {
     }
 
     /// Enables `TIER_HOST` mapping backed by `host_pages` pinned host pages.
-    pub fn enable_tier(&mut self, host_pages: usize) {
+    pub fn enable_tier(&mut self, host_pages: usize, policy: Box<dyn Tiering>) {
         if self.index_pool > 0 && host_pages > 0 {
             let cap = self.tier_cap(host_pages);
-            self.tier = Some(TierMap::new(cap, self.pool, host_pages));
+            self.tier = Some(TierMap::new(cap, self.pool, host_pages, policy));
         }
+    }
+
+    /// The tier policy's level for a lane's page.
+    pub fn class(&self, spot: Spot, slots: usize) -> u8 {
+        let load = Load {
+            pages: self.pool,
+            slots,
+        };
+        self.tier
+            .as_ref()
+            .map_or(EVICT_COLD, |t| t.policy.class(spot, load))
     }
 
     fn tier_cap(&self, host_pages: usize) -> usize {
@@ -482,6 +474,11 @@ impl Lanes {
         }
     }
 
+    /// Updates physical pool size after a dynamic KV resize.
+    pub fn set_pool(&mut self, pool: usize) {
+        self.pool = pool.max(1);
+    }
+
     /// Whether slots share fewer physical pages than full capacity.
     pub fn shared(&self) -> bool {
         self.pool < self.table.entries.len() || self.index_table.is_some()
@@ -495,7 +492,8 @@ impl Lanes {
         if let Some(idx) = &mut self.index_table {
             idx.fill(|_| 0);
         }
-        let shared = self.shared();
+        let multi = self.table.dirty.len() > 1;
+        let shared = (multi && self.pool < self.table.entries.len()) || self.index_table.is_some();
         self.table.fill(|i| if shared { 0 } else { i as u32 });
     }
 
@@ -521,7 +519,7 @@ impl Lanes {
         alloc_pages: &[u32],
         write_pages: &[u32],
         priority: &[u8],
-        move_pages: &mut impl FnMut(bool, &[(u32, u32)]) -> Result<bool, E>,
+        move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, E>,
     ) -> Result<bool, E> {
         let Some(t) = &mut self.tier else {
             return Ok(false);

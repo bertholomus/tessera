@@ -1,48 +1,12 @@
 //! Each row's largest entries, best first.
 
-use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
-use tessera_lower::sites;
-use tessera_lower::{Draft, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Draft, Kernel, Knobs, Launch, Needs, Read, Shape, Step, T, Tree, knob, sites};
+
+use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
 /// The most threads that share one row's scan.
 const PARTS: usize = 512;
-
-/// Threads per row in the radix selector.
-const RADIX_THREADS: u32 = 256;
-
-/// Eleven-bit radix buckets per histogram pass.
-const HIST_BINS: u32 = 2048;
-
-/// Histogram bins reduced per thread.
-const HIST_STEP: u32 = HIST_BINS / RADIX_THREADS;
-
-/// Warps per radix block.
-const WARPS: u32 = RADIX_THREADS / LANES as u32;
-
-/// Elements per thread in each collect tile.
-const TILE_ELEMS: u32 = 4;
-
-/// Maximum `k` handled by the radix selector.
-const RADIX_MAX_K: usize = 8192;
-
-/// Shared pool slots for `k <= 4096`.
-const SLOTS_SMALL: u32 = 4096;
-
-/// Shared pool slots for `4096 < k <= 8192`.
-const SLOTS_LARGE: u32 = 8192;
-
-/// Scan scratch entries: per-thread plus bin totals.
-const SCAN_LEN: u32 = RADIX_THREADS + WARPS;
-
-/// The best index in each piece of each row.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(peaks, threads = self.rows * self.parts, work = self.rows * self.width)]
-pub(crate) struct Peaks {
-    pub rows: usize,
-    pub width: usize,
-    pub parts: usize,
-}
 
 /// Threads per row in the final argmax reduction.
 const ARGMAX_THREADS: u32 = 256;
@@ -56,13 +20,70 @@ const MERGE_THREADS: u32 = 256;
 /// Maximum candidate list cached in shared memory by `merge_top`.
 const MERGE_MAX: u32 = 1024;
 
+knob!("argmax", "parts", 1, 4096);
+knob!("argmax", "chunk_min_width", 1, 1_048_576);
+knob!("argmax", "chunk_max_k", 1, 64);
+knob!("argmax", "radix_min_k", 2, 8192);
+knob!("argmax", "argmax_threads", 32, 1024);
+knob!("argmax", "chunk_threads", 32, 1024);
+knob!("argmax", "merge_threads", 32, 1024);
+knob!("argmax", "merge_max", 32, 4096);
+knob!("argmax", "radix_threads", 64, 1024);
+knob!("argmax", "cache_keys", 0, 1);
+
+#[derive(Clone, Copy)]
+struct ArgmaxCfg {
+    parts: usize,
+    chunk_min_width: usize,
+    chunk_max_k: usize,
+    radix_min_k: usize,
+    argmax_threads: u32,
+    chunk_threads: u32,
+    merge_threads: u32,
+    merge_max: u32,
+    radix_threads: u32,
+    cache_keys: Option<bool>,
+}
+
+impl ArgmaxCfg {
+    fn of(knobs: &Knobs) -> Option<Self> {
+        let get = |name, default| knobs.get("argmax", name).unwrap_or(default);
+        let cfg = Self {
+            parts: get("parts", PARTS),
+            chunk_min_width: get("chunk_min_width", 512),
+            chunk_max_k: get("chunk_max_k", 32),
+            radix_min_k: get("radix_min_k", 33),
+            argmax_threads: get("argmax_threads", ARGMAX_THREADS as usize) as u32,
+            chunk_threads: get("chunk_threads", CHUNK_THREADS as usize) as u32,
+            merge_threads: get("merge_threads", MERGE_THREADS as usize) as u32,
+            merge_max: get("merge_max", MERGE_MAX as usize) as u32,
+            radix_threads: get("radix_threads", RADIX_THREADS as usize) as u32,
+            cache_keys: knobs.get("argmax", "cache_keys").map(|v| v != 0),
+        };
+        let pow2 = cfg.argmax_threads.is_power_of_two()
+            && cfg.chunk_threads.is_power_of_two()
+            && cfg.radix_threads.is_power_of_two()
+            && HIST_BINS.is_multiple_of(cfg.radix_threads);
+        pow2.then_some(cfg)
+    }
+}
+
+/// The best index in each piece of each row.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(peaks, threads = self.rows * self.parts, work = self.rows * self.width)]
+pub(crate) struct Peaks {
+    pub rows: usize,
+    pub width: usize,
+    pub parts: usize,
+}
+
 /// The best of each row's peaks.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    argmax,
+    argmax(self.threads, self.threads.trailing_zeros(), self.threads / 2),
     sizes = [self.rows, self.width, self.parts],
     work = self.rows * self.parts,
-    needs = argmax_needs(),
+    needs = group_needs(8 * self.threads as usize, self.threads),
     launches = argmax_launches,
 )]
 pub(crate) struct Argmax {
@@ -71,27 +92,40 @@ pub(crate) struct Argmax {
     pub parts: usize,
     pub first: usize,
     pub whole: usize,
+    pub threads: u32,
 }
 
-fn argmax_needs() -> Needs {
+/// Group memory of `bytes` for `threads`.
+pub(super) fn group_needs(bytes: usize, threads: u32) -> Needs {
     Needs {
-        group_bytes: 8 * ARGMAX_THREADS as usize,
-        group_threads: ARGMAX_THREADS as usize,
+        group_bytes: bytes,
+        group_threads: threads as usize,
         ..Needs::default()
     }
 }
 
-fn argmax_launches(k: &Argmax, step: &Step) -> Vec<Launch> {
+/// One launch of `across` blocks of `threads`.
+pub(super) fn grid_launch(
+    step: &Step,
+    sizes: &[usize],
+    across: usize,
+    threads: u32,
+) -> Vec<Launch> {
     let shape = Shape::Grid {
-        across: k.rows,
+        across,
         down: 1,
-        threads: ARGMAX_THREADS as usize,
+        threads: threads as usize,
     };
-    vec![Launch::plain(
+    vec![Launch::plain(step, sizes, shape)]
+}
+
+fn argmax_launches(k: &Argmax, step: &Step) -> Vec<Launch> {
+    grid_launch(
         step,
         &[k.rows, k.width, k.parts, k.first, k.whole],
-        shape,
-    )]
+        k.rows,
+        k.threads,
+    )
 }
 
 /// One thread per entry or pick, whichever is more.
@@ -112,10 +146,10 @@ pub(crate) struct TopK {
 /// Top `k` indices inside each winning chunk of each row.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    chunk_top,
+    chunk_top(self.threads, self.threads.trailing_zeros(), self.threads / 2),
     sizes = [self.rows, self.width, self.parts, self.k],
     work = self.rows * self.width * self.k / self.parts.max(1),
-    needs = chunk_needs(),
+    needs = group_needs(8 * self.threads as usize, self.threads),
     launches = chunk_launches,
 )]
 pub(crate) struct ChunkTop {
@@ -123,32 +157,25 @@ pub(crate) struct ChunkTop {
     pub width: usize,
     pub parts: usize,
     pub k: usize,
-}
-
-fn chunk_needs() -> Needs {
-    Needs {
-        group_bytes: 8 * CHUNK_THREADS as usize,
-        group_threads: CHUNK_THREADS as usize,
-        ..Needs::default()
-    }
+    pub threads: u32,
 }
 
 fn chunk_launches(c: &ChunkTop, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: c.rows * c.k,
-        down: 1,
-        threads: CHUNK_THREADS as usize,
-    };
-    vec![Launch::plain(step, &[c.rows, c.width, c.parts, c.k], shape)]
+    grid_launch(
+        step,
+        &[c.rows, c.width, c.parts, c.k],
+        c.rows * c.k,
+        c.threads,
+    )
 }
 
 /// Selects top `k` from `total` distinct row candidates.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    merge_top,
+    merge_top(self.threads, self.merge_max),
     sizes = [self.rows, self.width, self.total, self.k],
     work = self.rows * self.total * self.total,
-    needs = merge_needs(),
+    needs = group_needs(8 * self.merge_max as usize, self.threads),
     launches = merge_launches,
 )]
 pub(crate) struct MergeTop {
@@ -158,104 +185,17 @@ pub(crate) struct MergeTop {
     pub k: usize,
     pub first: usize,
     pub whole: usize,
-}
-
-fn merge_needs() -> Needs {
-    Needs {
-        group_bytes: 8 * MERGE_MAX as usize,
-        group_threads: MERGE_THREADS as usize,
-        ..Needs::default()
-    }
+    pub threads: u32,
+    pub merge_max: u32,
 }
 
 fn merge_launches(m: &MergeTop, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: m.rows,
-        down: 1,
-        threads: MERGE_THREADS as usize,
-    };
-    vec![Launch::plain(
+    grid_launch(
         step,
         &[m.rows, m.width, m.total, m.k, m.first, m.whole],
-        shape,
-    )]
-}
-
-/// Radix-select and bitonic-sort top `k`, one block per row.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = radix_name(self.k),
-    source = radix_source,
-    launches = radix_launches,
-    work = radix_work(self),
-    needs = radix_needs(self),
-)]
-pub(crate) struct RadixTopK {
-    pub rows: usize,
-    pub width: usize,
-    pub k: usize,
-    pub first: usize,
-    pub whole: usize,
-}
-
-fn radix_name(k: usize) -> &'static str {
-    match k {
-        0..=2048 => "radix_top_k",
-        2049..=4096 => "radix_top_k_4096",
-        _ => "radix_top_k_8192",
-    }
-}
-
-fn radix_slots(k: usize) -> usize {
-    match k {
-        0..=4096 => SLOTS_SMALL as usize,
-        _ => SLOTS_LARGE as usize,
-    }
-}
-
-fn radix_body(k: &RadixTopK) -> Body {
-    match k.k {
-        0..=2048 => radix_top_k_ir::<SLOTS_SMALL, 11, true>(),
-        2049..=4096 => radix_top_k_ir::<SLOTS_SMALL, 12, false>(),
-        _ => radix_top_k_ir::<SLOTS_LARGE, 13, false>(),
-    }
-}
-
-fn radix_source(k: &RadixTopK) -> Source {
-    Source::named(radix_body(k), format!("plan_{}", k.name()))
-}
-
-fn radix_launches(k: &RadixTopK, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: k.rows,
-        down: 1,
-        threads: RADIX_THREADS as usize,
-    };
-    vec![Launch::plain(
-        step,
-        &[k.rows, k.width, k.k, k.first, k.whole],
-        shape,
-    )]
-}
-
-fn radix_needs(k: &RadixTopK) -> Needs {
-    Needs {
-        group_bytes: 4 * (radix_slots(k.k) + HIST_BINS as usize + SCAN_LEN as usize),
-        group_threads: RADIX_THREADS as usize,
-        ..Needs::default()
-    }
-}
-
-fn radix_work(k: &RadixTopK) -> usize {
-    let passes: usize = if k.width > k.k { 4 } else { 1 };
-    let cap = k.k.min(k.width).max(1).next_power_of_two();
-    let stages = cap.trailing_zeros() as usize;
-    let sort = cap * stages * (stages + 1) / 4;
-    let per_row = passes
-        .saturating_mul(k.width)
-        .saturating_add(sort)
-        .saturating_add(RADIX_THREADS as usize * 4);
-    k.rows.saturating_mul(per_row)
+        m.rows,
+        m.threads,
+    )
 }
 
 /// Picks go by value, then index. Spare picks hold `whole`.
@@ -290,6 +230,24 @@ fn top_k(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, k: u32, first
     }
     if t >= finite && t < k {
         out[(row * k + t) as u64] = whole;
+    }
+}
+
+/// Best entry ends in slot 0. Lowest index wins ties.
+#[kernel]
+fn best_of(val_s: &mut Shared<f32>, idx_s: &mut Shared<u32>, steps: u32, half: u32) {
+    let l = lid();
+    for shift in 0..steps {
+        let s = half >> shift;
+        if l < s {
+            let ov = val_s[l + s];
+            let oi = idx_s[l + s];
+            if ov > val_s[l] || (ov == val_s[l] && oi < idx_s[l]) {
+                val_s[l] = ov;
+                idx_s[l] = oi;
+            }
+        }
+        barrier();
     }
 }
 
@@ -329,8 +287,11 @@ fn argmax(
     parts: u32,
     first: u32,
     whole: u32,
+    #[build] threads: u32,
+    #[build] steps: u32,
+    #[build] half: u32,
 ) {
-    let row = gid() / ARGMAX_THREADS;
+    let row = gid() / threads;
     if row >= rows {
         return;
     }
@@ -338,7 +299,7 @@ fn argmax(
     let at = row as u64 * width as u64;
     let mut arg = width;
     let mut best = f32::NEG_INFINITY;
-    for p in (l..parts).by(ARGMAX_THREADS) {
+    for p in (l..parts).by(threads) {
         let i = peaks[(row * parts + p) as u64];
         if i < width {
             let v = x[at + i as u64];
@@ -348,25 +309,12 @@ fn argmax(
             }
         }
     }
-    let mut val_s = shared::<f32>(ARGMAX_THREADS);
-    let mut idx_s = shared::<u32>(ARGMAX_THREADS);
+    let mut val_s = shared::<f32>(threads);
+    let mut idx_s = shared::<u32>(threads);
     val_s[l] = best;
     idx_s[l] = arg;
     barrier();
-    for shift in 0..8 {
-        let s = 128u32 >> shift;
-        if l < s {
-            let ov = val_s[l + s];
-            let oi = idx_s[l + s];
-            let cv = val_s[l];
-            let ci = idx_s[l];
-            if ov > cv || (ov == cv && oi < ci) {
-                val_s[l] = ov;
-                idx_s[l] = oi;
-            }
-        }
-        barrier();
-    }
+    best_of(&mut val_s, &mut idx_s, steps, half);
     if l == 0 {
         let win = idx_s[0];
         out[row as u64] = if win < width { first + win } else { whole };
@@ -383,8 +331,11 @@ fn chunk_top(
     width: u32,
     parts: u32,
     k: u32,
+    #[build] threads: u32,
+    #[build] steps: u32,
+    #[build] half: u32,
 ) {
-    let item = gid() / CHUNK_THREADS;
+    let item = gid() / threads;
     if item >= rows * k {
         return;
     }
@@ -393,7 +344,7 @@ fn chunk_top(
     let win = winners[item as u64];
     let dst = (item * k) as u64;
     if win >= width {
-        for p in (l..k).by(CHUNK_THREADS) {
+        for p in (l..k).by(threads) {
             out[dst + p as u64] = width;
         }
         return;
@@ -406,8 +357,8 @@ fn chunk_top(
         width
     };
     let at = row as u64 * width as u64;
-    let mut val_s = shared::<f32>(CHUNK_THREADS);
-    let mut idx_s = shared::<u32>(CHUNK_THREADS);
+    let mut val_s = shared::<f32>(threads);
+    let mut idx_s = shared::<u32>(threads);
     if l == 0 {
         out[dst] = win;
     }
@@ -416,7 +367,7 @@ fn chunk_top(
     for p in 1..k {
         let mut arg = width;
         let mut best = f32::NEG_INFINITY;
-        for i in (from + l..to).by(CHUNK_THREADS) {
+        for i in (from + l..to).by(threads) {
             let v = x[at + i as u64];
             if v > f32::NEG_INFINITY {
                 let under = v < cap || (v == cap && i > prev);
@@ -429,18 +380,7 @@ fn chunk_top(
         val_s[l] = best;
         idx_s[l] = arg;
         barrier();
-        for shift in 0..7 {
-            let s = 64u32 >> shift;
-            if l < s {
-                let ov = val_s[l + s];
-                let oi = idx_s[l + s];
-                if ov > val_s[l] || (ov == val_s[l] && oi < idx_s[l]) {
-                    val_s[l] = ov;
-                    idx_s[l] = oi;
-                }
-            }
-            barrier();
-        }
+        best_of(&mut val_s, &mut idx_s, steps, half);
         cap = val_s[0];
         prev = idx_s[0];
         if l == 0 {
@@ -462,17 +402,19 @@ fn merge_top(
     k: u32,
     first: u32,
     whole: u32,
+    #[build] threads: u32,
+    #[build] merge_max: u32,
 ) {
-    let row = gid() / MERGE_THREADS;
+    let row = gid() / threads;
     if row >= rows {
         return;
     }
     let l = lid();
     let at = row as u64 * width as u64;
     let base = (row * total) as u64;
-    let mut vals = shared::<f32>(MERGE_MAX);
-    let mut idxs = shared::<u32>(MERGE_MAX);
-    for m in (l..total).by(MERGE_THREADS) {
+    let mut vals = shared::<f32>(merge_max);
+    let mut idxs = shared::<u32>(merge_max);
+    for m in (l..total).by(threads) {
         let idx = cands[base + m as u64];
         idxs[m] = idx;
         vals[m] = if idx < width {
@@ -482,7 +424,7 @@ fn merge_top(
         };
     }
     barrier();
-    for t in (l..total).by(MERGE_THREADS) {
+    for t in (l..total).by(threads) {
         let idx = idxs[t];
         let val = vals[t];
         let mut rank = 0u32;
@@ -506,320 +448,6 @@ fn merge_top(
     }
 }
 
-/// Order-preserving `u32` key for `v > -inf`, else `0`.
-#[kernel]
-fn float_key(v: f32) -> u32 {
-    let b = v.to_bits();
-    let mag = b & 0x7fff_ffffu32;
-    let valid = mag <= 0x7f80_0000u32 && b != 0xff80_0000u32;
-    let ord = if mag == 0u32 {
-        0x8000_0000u32
-    } else if (b & 0x8000_0000u32) != 0u32 {
-        !b
-    } else {
-        b ^ 0x8000_0000u32
-    };
-    if valid { ord } else { 0u32 }
-}
-
-/// Radix-selects and bitonic-sorts top `k` indices per row.
-#[kernel]
-fn radix_top_k<const SLOTS: u32, const MAX_STAGES: u32, const CACHE_KEYS: bool>(
-    x: Buf<F32>,
-    mut out: BufMut<U32>,
-    rows: u32,
-    width: u32,
-    k: u32,
-    first: u32,
-    whole: u32,
-) {
-    let row = gid() / RADIX_THREADS;
-    if row >= rows {
-        return;
-    }
-    let l = lid();
-    let at = row as u64 * width as u64;
-    let out_at = row as u64 * k as u64;
-    let mut pool = shared::<u32>(SLOTS);
-    let mut hist = atomic_shared(HIST_BINS);
-    let mut scan = shared::<u32>(SCAN_LEN);
-
-    let mut strict_min = 1u32;
-    let mut thresh = 0u32;
-    let mut need_eq = 0u32;
-    if width > k {
-        let mut prefix = 0u32;
-        let mut mask = 0u32;
-        let mut need = k;
-        let mut done = false;
-        let passes = 3u32;
-        for pass in 0..passes {
-            let shift = if pass == 0u32 {
-                21u32
-            } else if pass == 1u32 {
-                10u32
-            } else {
-                0u32
-            };
-            let bmask = if pass < 2u32 { 2047u32 } else { 1023u32 };
-            if !done {
-                for j in (l..HIST_BINS).by(RADIX_THREADS) {
-                    hist[j] = 0u32;
-                }
-            }
-            barrier();
-            if !done {
-                let mut run_b = HIST_BINS;
-                let mut run_c = 0u32;
-                for i in (l..width).by(RADIX_THREADS) {
-                    let key = float_key(x[at + i as u64]);
-                    if key != 0u32 && (key & mask) == prefix {
-                        let d = (key >> shift) & bmask;
-                        if d == run_b {
-                            run_c += 1u32;
-                        } else {
-                            if run_c > 0u32 {
-                                hist.add(run_b, run_c);
-                            }
-                            run_b = d;
-                            run_c = 1u32;
-                        }
-                    }
-                }
-                if run_c > 0u32 {
-                    hist.add(run_b, run_c);
-                }
-            }
-            barrier();
-            if !done {
-                let base = l * HIST_STEP;
-                let mut sum = 0u32;
-                for j in 0..HIST_STEP {
-                    sum += hist[base + j];
-                }
-                scan[l] = sum;
-            }
-            barrier();
-            if !done && l < WARPS {
-                let w_base = l * LANES as u32;
-                let mut wt = 0u32;
-                for j in 0..LANES as u32 {
-                    wt += scan[w_base + j];
-                }
-                scan[RADIX_THREADS + l] = wt;
-            }
-            barrier();
-            if !done {
-                if pass == 0u32 {
-                    let mut finite = 0u32;
-                    for w in 0..WARPS {
-                        finite += scan[RADIX_THREADS + w];
-                    }
-                    if finite <= k {
-                        done = true;
-                    }
-                }
-                if !done {
-                    let mut win_w = 0u32;
-                    let mut found_w = false;
-                    for rev in 0..WARPS {
-                        if !found_w {
-                            let w = WARPS - 1u32 - rev;
-                            let c = scan[RADIX_THREADS + w];
-                            if need > c {
-                                need -= c;
-                            } else {
-                                win_w = w;
-                                found_w = true;
-                            }
-                        }
-                    }
-                    let mut win_m = 0u32;
-                    let mut found_m = false;
-                    let w_base = win_w * LANES as u32;
-                    for rev in 0..LANES as u32 {
-                        if !found_m {
-                            let m = LANES as u32 - 1u32 - rev;
-                            let c = scan[w_base + m];
-                            if need > c {
-                                need -= c;
-                            } else {
-                                win_m = w_base + m;
-                                found_m = true;
-                            }
-                        }
-                    }
-                    let mut found_b = false;
-                    let b_base = win_m * HIST_STEP;
-                    for rev in 0..HIST_STEP {
-                        if !found_b {
-                            let j = HIST_STEP - 1u32 - rev;
-                            let b = b_base + j;
-                            let c = hist[b];
-                            if need > c {
-                                need -= c;
-                            } else {
-                                prefix = prefix | (b << shift);
-                                mask = mask | (bmask << shift);
-                                if c == need {
-                                    strict_min = if prefix > 0u32 { prefix } else { 1u32 };
-                                    done = true;
-                                }
-                                found_b = true;
-                            }
-                        }
-                    }
-                }
-            }
-            barrier();
-        }
-        if !done {
-            strict_min = prefix + 1u32;
-            thresh = prefix;
-            need_eq = need;
-        }
-    }
-
-    let mut running_gt = 0u32;
-    let mut running_eq = 0u32;
-    let eq_base = k - need_eq;
-    let tile = RADIX_THREADS * TILE_ELEMS;
-    for base in (0..width).by(tile) {
-        let t_base = base + l * TILE_ELEMS;
-        let mut keys = [0u32; TILE_ELEMS as usize];
-        let mut c_gt = 0u32;
-        let mut c_eq = 0u32;
-        for s in 0..TILE_ELEMS {
-            let idx = t_base + s;
-            let mut key = 0u32;
-            if idx < width {
-                key = float_key(x[at + idx as u64]);
-            }
-            keys[s as usize] = key;
-            if key >= strict_min {
-                c_gt += 1u32;
-            } else if need_eq > 0u32 && key == thresh {
-                c_eq += 1u32;
-            }
-        }
-        scan[l] = c_gt | (c_eq << 16u32);
-        barrier();
-        if l < WARPS {
-            let mut sum = 0u32;
-            let w_base = l * LANES as u32;
-            for j in 0..LANES as u32 {
-                let v = scan[w_base + j];
-                scan[w_base + j] = sum;
-                sum += v;
-            }
-            scan[RADIX_THREADS + l] = sum;
-        }
-        barrier();
-        let warp = l / LANES as u32;
-        let mut w_pre = 0u32;
-        let mut tile_tot = 0u32;
-        for w in 0..WARPS {
-            let wt = scan[RADIX_THREADS + w];
-            if w < warp {
-                w_pre += wt;
-            }
-            tile_tot += wt;
-        }
-        let pre = w_pre + scan[l];
-        let mut pos_gt = running_gt + (pre & 0xffffu32);
-        let mut pos_eq = running_eq + (pre >> 16u32);
-        for s in 0..TILE_ELEMS {
-            let idx = t_base + s;
-            let key = keys[s as usize];
-            if key >= strict_min {
-                if pos_gt < k {
-                    pool[pos_gt] = idx;
-                    if CACHE_KEYS {
-                        pool[2048u32 + pos_gt] = key;
-                    }
-                }
-                pos_gt += 1u32;
-            } else if need_eq > 0u32 && key == thresh {
-                if pos_eq < need_eq {
-                    out[out_at + (eq_base + pos_eq) as u64] = first + idx;
-                }
-                pos_eq += 1u32;
-            }
-        }
-        running_gt += tile_tot & 0xffffu32;
-        running_eq += tile_tot >> 16u32;
-        barrier();
-    }
-
-    let above = running_gt;
-    let mut cap = 1u32;
-    let max_stages = MAX_STAGES;
-    for _s in 0..max_stages {
-        if cap < above {
-            cap = cap * 2u32;
-        }
-    }
-    for p in (above + l..cap).by(RADIX_THREADS) {
-        pool[p] = width;
-        if CACHE_KEYS {
-            pool[2048u32 + p] = 0u32;
-        }
-    }
-    barrier();
-
-    let pairs = cap / 2u32;
-    for stage in 0..max_stages {
-        let size = 2u32 << stage;
-        for sub in 0..stage + 1u32 {
-            if size <= cap {
-                let stride = 1u32 << (stage - sub);
-                for pair in (l..pairs).by(RADIX_THREADS) {
-                    let block = pair / stride;
-                    let off = pair % stride;
-                    let p = block * stride * 2u32 + off;
-                    let q = p + stride;
-                    let ip = pool[p];
-                    let iq = pool[q];
-                    let mut kp = 0u32;
-                    let mut kq = 0u32;
-                    if CACHE_KEYS {
-                        kp = pool[2048u32 + p];
-                        kq = pool[2048u32 + q];
-                    } else {
-                        if ip < width {
-                            kp = float_key(x[at + ip as u64]);
-                        }
-                        if iq < width {
-                            kq = float_key(x[at + iq as u64]);
-                        }
-                    }
-                    let q_better = kq > kp || (kq == kp && iq < ip);
-                    let dir = (p & size) == 0u32;
-                    let swap = if dir { q_better } else { !q_better };
-                    if swap {
-                        pool[p] = iq;
-                        pool[q] = ip;
-                        if CACHE_KEYS {
-                            pool[2048u32 + p] = kq;
-                            pool[2048u32 + q] = kp;
-                        }
-                    }
-                }
-            }
-            barrier();
-        }
-    }
-
-    for p in (l..above).by(RADIX_THREADS) {
-        out[out_at + p as u64] = first + pool[p];
-    }
-    if need_eq == 0u32 {
-        for p in (above + l..k).by(RADIX_THREADS) {
-            out[out_at + p as u64] = whole;
-        }
-    }
-}
-
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sites::Top {
         x,
@@ -829,45 +457,46 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
         whole,
     } = tree.site(at)?;
+    let cfg = ArgmaxCfg::of(&tree.knobs)?;
+    let parts = cfg.parts.min(width);
     if k > 1 {
-        if width > 512 && k <= 32 {
-            let parts = PARTS.min(width / 2).max(k);
-            return Some(vec![
-                Draft::new(Peaks { rows, width, parts }, [x], rows * parts),
+        let can_chunk = width > cfg.chunk_min_width
+            && k <= cfg.chunk_max_k
+            && k * k <= cfg.merge_max as usize
+            && parts >= k
+            && parts <= cfg.merge_max as usize;
+        if can_chunk {
+            let merge = |total, first, whole, src| {
                 Draft::new(
                     MergeTop {
                         rows,
                         width,
-                        total: parts,
+                        total,
                         k,
-                        first: 0,
-                        whole: width,
+                        first,
+                        whole,
+                        threads: cfg.merge_threads,
+                        merge_max: cfg.merge_max,
                     },
-                    [Read::Node(x), Read::Draft(0)],
+                    [Read::Node(x), Read::Draft(src)],
                     rows * k,
-                ),
+                )
+            };
+            return Some(vec![
+                Draft::new(Peaks { rows, width, parts }, [x], rows * parts),
+                merge(parts, 0, width, 0),
                 Draft::new(
                     ChunkTop {
                         rows,
                         width,
                         parts,
                         k,
+                        threads: cfg.chunk_threads,
                     },
                     [Read::Node(x), Read::Draft(1)],
                     rows * k * k,
                 ),
-                Draft::new(
-                    MergeTop {
-                        rows,
-                        width,
-                        total: k * k,
-                        k,
-                        first,
-                        whole,
-                    },
-                    [Read::Node(x), Read::Draft(2)],
-                    rows * k,
-                ),
+                merge(k * k, first, whole, 2),
             ]);
         }
         let mut drafts = vec![Draft::new(
@@ -881,7 +510,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             [x],
             rows * k,
         )];
-        if k > 32 && k <= RADIX_MAX_K {
+        if k >= cfg.radix_min_k && k <= RADIX_MAX_K {
             drafts.push(
                 Draft::new(
                     RadixTopK {
@@ -890,6 +519,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                         k,
                         first,
                         whole,
+                        threads: cfg.radix_threads,
+                        cache_keys: cfg.cache_keys.unwrap_or(k <= 2048),
                     },
                     [x],
                     rows * k,
@@ -899,7 +530,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         return Some(drafts);
     }
-    let parts = PARTS.min(width).max(1);
+    let parts = parts.max(1);
     let both = [Read::Node(x), Read::Draft(0)];
     Some(vec![
         Draft::new(Peaks { rows, width, parts }, [x], rows * parts),
@@ -910,6 +541,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 parts,
                 first,
                 whole,
+                threads: cfg.argmax_threads,
             },
             both,
             rows,

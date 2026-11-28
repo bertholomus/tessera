@@ -1,5 +1,7 @@
 //! An entry as trees: values with one reader join it.
 
+mod own;
+
 use crate::extent::Extent;
 use crate::form::{F32_FORM, Load, Pins, Site};
 use crate::kernels::MapStage;
@@ -9,68 +11,16 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-use tessera_codegen::kept::{self, Layout};
+pub use own::sliding_ring;
+use std::collections::HashMap;
+use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimExpr, DimName, Graph, Lower, Mask, NodeId, Op, Parts, Pin, Placement,
-    Region, Role, Shape, Stage, View,
+    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region, Role,
+    Shape, Stage, View,
 };
 
 /// Max rows per launch a sliding ring reserves.
 pub const RING_CHUNK: usize = 2048;
-
-/// Ring capacity for sliding-window kept `index`, if smaller than context.
-pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    let k = g.kept.get(index as usize)?;
-    let DimExpr::Dim(axis) = k.shape.0.get(1)? else {
-        return None;
-    };
-    let context = g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
-    let appends: Vec<NodeId> = g
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.op == Op::Append(index))
-        .map(|(i, _)| NodeId(i as u32))
-        .collect();
-    if appends.is_empty() {
-        return None;
-    }
-    let mut max_back: Option<usize> = None;
-    for n in &g.nodes {
-        let reads = n
-            .args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| appends.contains(a));
-        for (pos, _) in reads {
-            let Op::Attend(a) = &n.op else {
-                return None;
-            };
-            let Mask::Back(back) = a.mask else {
-                return None;
-            };
-            if !a.ragged || a.picked || (pos != 1 && pos != 2) {
-                return None;
-            }
-            let b = back as usize;
-            max_back = Some(max_back.map_or(b, |m| m.max(b)));
-        }
-    }
-    let back = max_back?;
-    let rows_max = g
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::Rows)
-        .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let chunk = rows_max.min(RING_CHUNK);
-    let raw = back + 1 + chunk;
-    let ring = if rows_max < 64 {
-        raw
-    } else {
-        raw.next_multiple_of(64)
-    };
-    (ring < context).then_some(ring)
-}
 
 /// Entry outputs a launch reads, one bit each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,6 +80,30 @@ pub struct Node {
     pub from: NodeId,
 }
 
+impl Node {
+    pub(crate) fn new(
+        term: Term,
+        args: Vec<T>,
+        (shape, extents): (Vec<usize>, Vec<Extent>),
+        form: &'static dyn Load,
+        from: NodeId,
+    ) -> Self {
+        Self {
+            term,
+            args,
+            shape,
+            extents,
+            form,
+            from,
+        }
+    }
+}
+
+/// A dimension's size among `sizes`.
+pub(crate) fn lookup(sizes: &[(DimName, u64)], name: DimName) -> Option<u64> {
+    sizes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
 /// The nodes an entry needs, with their sizes and readers.
 pub struct Tree<'a> {
     pub g: &'a Graph,
@@ -146,10 +120,14 @@ pub struct Tree<'a> {
     pub kept: &'static dyn Layout,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
+    /// Current physical paged KV rows when growing dynamically.
+    pub kept_alloc_rows: Option<usize>,
     /// Split `(kv_vram_rows, index_vram_rows)` for sparse MLA models.
     pub index_rows: Option<(usize, usize)>,
     /// Operand precision for matrix-unit kernels.
     pub compute: Compute,
+    /// Spot precision per graph node, when any spot sets one.
+    pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
     /// Model config JSON for runtime rules.
@@ -163,6 +141,12 @@ pub struct Tree<'a> {
     at: Vec<Option<T>>,
     /// Per node: a region output a region rule claims.
     ends: Vec<bool>,
+    /// First append node for each kept tensor.
+    kept_appends: Vec<Option<T>>,
+    /// Whether each kept tensor feeds only picked attention.
+    sparse_kept: Vec<bool>,
+    /// Sliding-window ring capacity for each kept tensor, if smaller.
+    kept_rings: Vec<Option<usize>>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -317,12 +301,12 @@ fn sized(
     let at = |e: &tessera_graph::DimExpr, vary: DimName, value: u64| {
         let size = |name| match name == vary {
             true => Some(value),
-            false => sizes.iter().find(|(n, _)| *n == name).map(|(_, n)| *n),
+            false => lookup(sizes, name),
         };
         e.value(&g.dims, &size).map(|v| v as i64)
     };
     let most = |e: &tessera_graph::DimExpr| {
-        let size = |name| sizes.iter().find(|(n, _)| *n == name).map(|(_, n)| *n);
+        let size = |name| lookup(sizes, name);
         e.value(&g.dims, &size).map(|n| n as usize)
     };
     let dim = |e: &tessera_graph::DimExpr| -> Option<Extent> {
@@ -383,13 +367,11 @@ impl<'a> Tree<'a> {
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
         let outputs: Vec<usize> = wanted.map(|(_, o)| o.node.0 as usize).collect();
         let mut roots = outputs.clone();
-        if wants == Wants::NONE {
-            // The appends a launch of every output would make.
+        if wants != Wants::ALL {
+            // Keep every append a full launch would make.
             let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
             let full = needed(g, &all);
-            roots = (0..g.nodes.len())
-                .filter(|&i| full[i] && g.nodes[i].op.keeps())
-                .collect();
+            roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
@@ -403,8 +385,10 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_rows: None,
+            kept_alloc_rows: None,
             index_rows: None,
             compute: Compute::default(),
+            computes: Vec::new(),
             knobs: Knobs::default(),
             config: None,
             parts: parts.clone(),
@@ -412,6 +396,9 @@ impl<'a> Tree<'a> {
             shares: Vec::new(),
             at: Vec::new(),
             ends: Vec::new(),
+            kept_appends: Vec::new(),
+            sparse_kept: Vec::new(),
+            kept_rings: Vec::new(),
         };
         let ranks = parts.ranks();
         for port in &e.inputs {
@@ -424,7 +411,19 @@ impl<'a> Tree<'a> {
         let mut at: Vec<Option<T>> = vec![None; g.nodes.len()];
         // A rotated weight's leaves: codes, `suh`, `svh`.
         let mut turned: Vec<Option<[T; 3]>> = vec![None; g.nodes.len()];
+        // Sliced views of replicated nodes for owned readers.
+        let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
+        // Spot pins, built once per label.
+        let base_pins = pins;
+        let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
+        let mut spotted: HashMap<&str, Pins> = HashMap::new();
         for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
+            let pins: &Pins = match &labels {
+                Some(l) => spotted
+                    .entry(l[i].as_str())
+                    .or_insert_with(|| base_pins.at(&l[i])),
+                None => base_pins,
+            };
             let n = &g.nodes[i];
             let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
             let mut share = None;
@@ -434,8 +433,7 @@ impl<'a> Tree<'a> {
                 let a = axis as usize;
                 let whole = extents[a].most();
                 let fixed = extents[a] == Extent::Fixed(whole);
-                let Some((first, count)) = parts.part(whole, rank as usize).filter(|_| fixed)
-                else {
+                let Some((first, count)) = tree.part(whole).filter(|_| fixed) else {
                     let (shape, parts) = (n.ty.shape.clone(), parts.clone());
                     return Err(Size::Split {
                         axis: a,
@@ -454,14 +452,16 @@ impl<'a> Tree<'a> {
                     inner,
                 });
             }
+            own::own_extents(n, &mut extents, parts, rank)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
             let from = NodeId(i as u32);
             let missing = || Error::from(Unsupported::Unread { node: i });
             let args: Result<Vec<T>, Error> =
                 (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
-            let args = args?;
+            let mut args = args?;
+            own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
             let form = match &n.op {
-                Op::Weight(w) => pins.form(&g.weights[*w as usize].path),
+                Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
@@ -499,17 +499,8 @@ impl<'a> Tree<'a> {
             ) && all_causal(&tree, &args);
             let mut push = |term: Term, args: Vec<T>, node_form: &'static dyn Load| {
                 let (shape, extents) = (shape.clone(), extents.clone());
-                tree.nodes.push(Node {
-                    term,
-                    args,
-                    shape,
-                    extents,
-                    form: node_form,
-                    from,
-                });
-                tree.shares
-                    .push(share.filter(|_| matches!(n.op, Op::Weight(_))));
-                T(tree.nodes.len() as u32 - 1)
+                let node = Node::new(term, args, (shape, extents), node_form, from);
+                tree.add(node, share.filter(|_| matches!(n.op, Op::Weight(_))))
             };
             at[i] = Some(match &n.op {
                 Op::Input { entry: e, port } if *e as usize == entry => {
@@ -524,20 +515,47 @@ impl<'a> Tree<'a> {
                     let stages: Vec<&Stage> =
                         r.0.iter().filter(|s| ranks > 1 || !crossing(s)).collect();
                     let wired = n.numerics.and_then(|num| num.wire).is_some();
-                    if stages.contains(&&Stage::AllReduce) && !wired {
+                    let needs_wire = stages
+                        .iter()
+                        .any(|s| matches!(s, Stage::AllReduce | Stage::ReduceScatter));
+                    if needs_wire && !wired {
                         return Err(Unsupported::Wire { node: i }.into());
                     }
+                    let has_cross = stages.iter().any(|s| crossing(s));
+                    let mut crossed = !has_cross;
+                    let (in_shape, in_extents) = (
+                        tree.node(args[0]).shape.clone(),
+                        tree.node(args[0]).extents.clone(),
+                    );
                     let last = stages.len().saturating_sub(1);
                     for (idx, stage) in stages.into_iter().enumerate() {
+                        if matches!(stage, Stage::OwnRows) {
+                            crossed = true;
+                            let whole = tree.node(cur).shape[0];
+                            let (first, count) = parts.rows(whole, rank as usize);
+                            if count != whole || first != 0 {
+                                cur = own::slice_axis0(&mut tree, cur, first, count, &mut sliced);
+                            }
+                            continue;
+                        }
+                        if crossing(stage) {
+                            crossed = true;
+                        }
                         let operand = (stage.operands() == 1).then(|| rest.next());
                         let operand = operand.flatten().copied();
-                        let args = [cur].into_iter().chain(operand).collect();
+                        let stage_args = [cur].into_iter().chain(operand).collect();
                         let stage_role = (idx == last).then_some(roles[i]).flatten();
                         let stage_form = match n.ty.dtype.is_float() {
                             true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i]),
                             false => tessera_codegen::form::of(n.ty.dtype),
                         };
-                        cur = push(Term::Stage(stage.clone()), args, stage_form);
+                        let (sh, ex) = match crossed {
+                            true => (shape.clone(), extents.clone()),
+                            false => (in_shape.clone(), in_extents.clone()),
+                        };
+                        let term = Term::Stage(stage.clone());
+                        let node = Node::new(term, stage_args, (sh, ex), stage_form, from);
+                        cur = tree.add(node, None);
                     }
                     cur
                 }
@@ -545,8 +563,8 @@ impl<'a> Tree<'a> {
                     let mut plain = a.clone();
                     plain.picked = false;
                     let mut kept = args[..5].to_vec();
-                    if let Some(si) = a.sinks_arg() {
-                        kept.push(args[si]);
+                    for i in a.sinks_arg().into_iter().chain(a.rel_bias_arg()) {
+                        kept.push(args[i]);
                     }
                     push(Term::Op(Op::Attend(plain)), kept, form)
                 }
@@ -561,6 +579,7 @@ impl<'a> Tree<'a> {
                 tree.readers[a.0 as usize] += 1;
             }
         }
+        tree.index_kept();
         for o in outputs {
             let t = tree.at[o].expect("outputs are needed");
             tree.readers[t.0 as usize] += 1;
@@ -571,89 +590,26 @@ impl<'a> Tree<'a> {
         Ok(tree)
     }
 
+    /// Matrix-unit precision at `t`, with spot overrides.
+    pub fn compute_at(&self, t: T) -> Compute {
+        let from = self.node(t).from.0 as usize;
+        self.computes
+            .get(from)
+            .copied()
+            .flatten()
+            .unwrap_or(self.compute)
+    }
+
     /// The same tree, with matrix-unit precision `compute`.
     pub(crate) fn with_compute(mut self, compute: Compute) -> Self {
         self.compute = compute;
         self
     }
 
-    fn add(&mut self, node: Node, share: Option<Share>) -> T {
+    pub(crate) fn add(&mut self, node: Node, share: Option<Share>) -> T {
         self.nodes.push(node);
         self.shares.push(share);
         T(self.nodes.len() as u32 - 1)
-    }
-
-    /// A rotated weight's leaves: codes, `suh` and `svh`.
-    fn turned(
-        &mut self,
-        weight: u32,
-        (shape, extents): (&[usize], &[Extent]),
-        share: Option<Share>,
-        codes: &'static dyn Load,
-        from: NodeId,
-    ) -> [T; 3] {
-        let leaf = |part: u8, axis: usize, form: &'static dyn Load| Node {
-            term: Term::Leaf(Home::Part(weight, part)),
-            args: Vec::new(),
-            shape: match part {
-                0 => shape.to_vec(),
-                _ => vec![shape[axis]],
-            },
-            extents: match part {
-                0 => extents.to_vec(),
-                _ => vec![extents[axis]],
-            },
-            form,
-            from,
-        };
-        let along = |axis: u32| {
-            let cut = |s: Share| Share {
-                axis: 0,
-                inner: 1,
-                ..s
-            };
-            share.filter(|s| s.axis == axis).map(cut)
-        };
-        let f32 = crate::form::F32_FORM;
-        [
-            self.add(leaf(0, 0, codes), share),
-            self.add(leaf(1, 1, f32), along(1)),
-            self.add(leaf(2, 0, f32), along(0)),
-        ]
-    }
-
-    /// `x` through a rotated matmul: scale, turn, codes, turn, scale.
-    fn turn(
-        &mut self,
-        x: T,
-        [codes, suh, svh]: [T; 3],
-        (shape, extents): (&[usize], &[Extent]),
-        out_form: &'static dyn Load,
-        from: NodeId,
-    ) -> T {
-        let (rows, wide) = (self.node(x).shape.clone(), self.node(x).extents.clone());
-        let turn = Stage::Hadamard { block: 128 };
-        let mut step = |term: Term, args: Vec<T>, out: bool, form: &'static dyn Load| {
-            let (shape, extents) = match out {
-                true => (shape.to_vec(), extents.to_vec()),
-                false => (rows.clone(), wide.clone()),
-            };
-            let node = Node {
-                term,
-                args,
-                shape,
-                extents,
-                form,
-                from,
-            };
-            self.add(node, None)
-        };
-        let f32 = F32_FORM;
-        let scaled = step(Term::Stage(Stage::Mul), vec![x, suh], false, f32);
-        let turned = step(Term::Stage(turn.clone()), vec![scaled], false, f32);
-        let product = step(Term::Op(Op::Matmul), vec![turned, codes], true, f32);
-        let back = step(Term::Stage(turn), vec![product], true, f32);
-        step(Term::Stage(Stage::Mul), vec![back, svh], true, out_form)
     }
 
     /// Whether `t` reuses its input buffer without copying.
@@ -695,26 +651,15 @@ impl<'a> Tree<'a> {
         if g.ty.placement != (Placement::Split { axis: last }) || self.parts.ranks() <= 1 {
             return (0, width);
         }
-        let lookup = |d| self.sizes.iter().find(|(n, _)| *n == d).map(|(_, v)| *v);
-        let Some(whole) = g.ty.shape.0[last as usize]
-            .value(&self.g.dims, &lookup)
-            .map(|v| v as usize)
-        else {
+        let Some(whole) = self.eval(&g.ty.shape.0[last as usize]).map(|v| v as usize) else {
             return (0, width);
         };
-        let first = self
-            .parts
-            .part(whole, self.rank as usize)
-            .map_or(0, |(f, _)| f);
+        let first = self.part(whole).map_or(0, |(f, _)| f);
         (first, whole)
     }
 
     pub fn len(&self) -> usize {
         self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 
     pub fn node(&self, t: T) -> &Node {
@@ -792,25 +737,6 @@ impl<'a> Tree<'a> {
         P::find(self, t)
     }
 
-    /// Whether `t` closes a rotated matmul chain.
-    fn closes_turn(&self, t: T) -> bool {
-        let n = self.node(t);
-        if n.term != Term::Stage(Stage::Mul) {
-            return false;
-        }
-        let Some(&back) = n.args.first() else {
-            return false;
-        };
-        let b = self.node(back);
-        if !matches!(b.term, Term::Stage(Stage::Hadamard { .. })) {
-            return false;
-        }
-        let Some(&prod) = b.args.first() else {
-            return false;
-        };
-        self.node(prod).term == Term::Op(Op::Matmul)
-    }
-
     /// Whether `t` is an elementwise stage only its reader needs.
     pub(crate) fn joins(&self, t: T) -> bool {
         let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
@@ -843,97 +769,14 @@ impl<'a> Tree<'a> {
         self.at.get(id.0 as usize).copied().flatten()
     }
 
-    /// The node appending to kept `index`, and rows per slot.
-    pub fn kept_rows(&self, index: u32) -> Option<(T, usize)> {
-        let append = Term::Op(Op::Append(index));
-        let t = (0..self.len() as u32)
-            .map(T)
-            .find(|t| self.node(*t).term == append)?;
-        let DimExpr::Dim(axis) = &self.g.kept[index as usize].shape.0[1] else {
-            return None;
-        };
-        // A slot holds the axis's bound, whatever this launch sees.
-        let most = self.g.dims.iter().find(|d| d.name == *axis);
-        Some((t, most.map_or(0, |d| d.size.max() as usize)))
-    }
-
-    /// Append node, layout, and rows per slot for kept `index`.
-    pub fn kept_layout(&self, index: u32) -> Option<(T, &'static dyn Layout, usize)> {
-        let (t, context) = self.kept_rows(index)?;
-        match sliding_ring(self.g, index) {
-            Some(ring) => Some((t, kept::RING, ring)),
-            None => Some((t, self.kept, context)),
-        }
-    }
-
-    /// True if kept `index` feeds only picked attention.
-    pub fn is_sparse_kept(&self, index: u32) -> bool {
-        let mut stack: Vec<NodeId> = self
-            .g
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.op == Op::Append(index))
-            .map(|(i, _)| NodeId(i as u32))
-            .collect();
-        if stack.is_empty() {
-            return false;
-        }
-        let mut found = false;
-        while let Some(cur) = stack.pop() {
-            for (i, n) in self.g.nodes.iter().enumerate().skip(cur.0 as usize + 1) {
-                if !n.args.contains(&cur) {
-                    continue;
-                }
-                match &n.op {
-                    Op::View(_) => stack.push(NodeId(i as u32)),
-                    Op::Attend(a) if a.picked => found = true,
-                    _ => return false,
-                }
-            }
-        }
-        found
-    }
-
-    /// True if any kept tensor is sparse-read.
-    pub fn has_sparse_kept(&self) -> bool {
-        (0..self.g.kept.len() as u32).any(|i| self.is_sparse_kept(i))
-    }
-
-    /// Fixed shape of kept state `index`, split for this rank.
-    pub fn fixed_kept(&self, index: u32) -> Option<Vec<usize>> {
-        let k = self.g.kept.get(index as usize)?;
-        let size = |name| {
-            self.sizes
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, v)| *v)
-                .or_else(|| {
-                    self.g
-                        .dims
-                        .iter()
-                        .find(|d| d.name == name)
-                        .map(|d| d.size.max())
-                })
-        };
-        let mut shape: Vec<usize> = k
-            .shape
-            .0
-            .iter()
-            .map(|e| e.value(&self.g.dims, &size).map(|n| n as usize))
-            .collect::<Option<_>>()?;
-        if let Placement::Split { axis } = k.placement
-            && self.parts.ranks() > 1
-        {
-            let a = axis as usize;
-            shape[a] = self.parts.part(shape[a], self.rank as usize)?.1;
-        }
-        Some(shape)
-    }
-
     /// A dimension's size in this view.
     pub fn size(&self, name: DimName) -> Option<u64> {
-        self.sizes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        lookup(&self.sizes, name)
+    }
+
+    /// This rank's `(first, count)` of `whole` along a split axis.
+    pub(crate) fn part(&self, whole: usize) -> Option<(usize, usize)> {
+        self.parts.part(whole, self.rank as usize)
     }
 
     /// Roots inside a cover at `t`. `None` if one leaks.
@@ -990,7 +833,6 @@ impl<'a> Tree<'a> {
 
     /// Evaluates a dimension expression at this tree's concrete sizes.
     pub fn eval(&self, expr: &tessera_graph::DimExpr) -> Option<u64> {
-        let lookup = |name| self.sizes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
-        expr.value(&self.g.dims, &lookup)
+        expr.value(&self.g.dims, &|name| self.size(name))
     }
 }

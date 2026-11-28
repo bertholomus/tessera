@@ -30,6 +30,9 @@ pub struct KernelAttrs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpcHandle(pub [u8; 64]);
 
+/// The lane host copies queue on, below compute priority.
+pub const COPY_LANE: u8 = 2;
+
 static ORDINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets the GPU ordinal opened on first context use.
@@ -38,6 +41,7 @@ pub fn select(ordinal: usize) {
 }
 
 /// The GPU ordinal selected for the process-wide context.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn ordinal() -> usize {
     ORDINAL.load(Ordering::Relaxed)
 }
@@ -96,6 +100,16 @@ pub trait Device: Clone + Send + Sync + 'static {
         self.upload(dst, &tmp)
     }
     fn compile(&self, source: &str, entry: &str) -> Result<Self::Kernel, Error>;
+    /// Compiles `source` with extra backend compiler flags.
+    fn compile_with(
+        &self,
+        source: &str,
+        entry: &str,
+        flags: &[&str],
+    ) -> Result<Self::Kernel, Error> {
+        let _ = flags;
+        self.compile(source, entry)
+    }
     /// Waits for every launch. Returns the device's own seconds.
     fn finish(&self) -> Result<Option<f64>, Error>;
 
@@ -225,6 +239,29 @@ pub trait Device: Clone + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether this device supports concurrent encoding with explicit barriers.
+    fn has_barriers(&self) -> bool {
+        false
+    }
+
+    /// Toggles concurrent launch mode on this thread's open encoder.
+    fn set_concurrent(&self, _on: bool) {}
+
+    /// Orders prior concurrent launches before subsequent ones.
+    fn barrier(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Queues `pinned` on the active lane. It must outlive that.
+    fn queue_upload(&self, ptr: u64, pinned: &[u8]) -> Result<(), Error> {
+        self.upload(ptr, pinned)
+    }
+
+    /// Queues a copy into `pinned` on the active lane.
+    fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), Error> {
+        self.download(ptr, pinned)
+    }
+
     /// Whether this thread is recording a device graph now.
     fn capturing(&self) -> bool {
         false
@@ -245,7 +282,8 @@ pub trait Device: Clone + Send + Sync + 'static {
     }
 }
 
-type KernelMap<K> = OnceLock<Mutex<HashMap<(usize, &'static str), K>>>;
+type KernelKey = ((usize, usize), (usize, usize), &'static str);
+type KernelMap<K> = OnceLock<Mutex<HashMap<KernelKey, K>>>;
 
 /// One backend's context and kernels, made on first use.
 pub struct Caches<D: Device> {
@@ -279,7 +317,7 @@ pub fn cached_context<D: Device>() -> Result<&'static D, Error> {
 /// Keyed by address. Each embedded image builds once.
 fn lookup<D: Device>(
     map: &KernelMap<D::Kernel>,
-    key: (usize, &'static str),
+    key: KernelKey,
     build: impl FnOnce(&D) -> Result<D::Kernel, Error>,
 ) -> Result<D::Kernel, Error> {
     let map = map.get_or_init(Default::default);
@@ -296,8 +334,24 @@ pub fn cached_source<D: Device>(
     source: &'static str,
     entry: &'static str,
 ) -> Result<D::Kernel, Error> {
-    let key = (source.as_ptr() as usize, entry);
-    lookup(&D::caches().sources, key, |c: &D| c.compile(source, entry))
+    cached_prefixed::<D>("", source, entry)
+}
+
+/// Compile `prefix` before `source`, once per process.
+pub fn cached_prefixed<D: Device>(
+    prefix: &'static str,
+    source: &'static str,
+    entry: &'static str,
+) -> Result<D::Kernel, Error> {
+    let pkey = match prefix.is_empty() {
+        true => (0, 0),
+        false => (prefix.as_ptr() as usize, prefix.len()),
+    };
+    let key = (pkey, (source.as_ptr() as usize, source.len()), entry);
+    lookup(&D::caches().sources, key, |c: &D| match prefix.is_empty() {
+        true => c.compile(source, entry),
+        false => c.compile(&format!("{prefix}{source}"), entry),
+    })
 }
 
 /// A device allocation, freed on drop.
@@ -346,6 +400,9 @@ impl<D: Device> DeviceBuffer<D> {
     }
 
     fn host(&self) -> Option<NonNull<u8>> {
+        if D::BACKEND == Backend::Metal && self.ctx.capturing() {
+            return None;
+        }
         self.host.or_else(|| self.ctx.mapped(self.ptr, self.size))
     }
 
@@ -378,6 +435,7 @@ impl<D: Device> DeviceBuffer<D> {
         self.ctx.download(self.ptr, bytes)
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn write_f32(&self, data: &[f32]) -> Result<(), Error> {
         // The byte view is exact: f32 is plain data.
         let bytes =
@@ -385,6 +443,7 @@ impl<D: Device> DeviceBuffer<D> {
         self.write_bytes(bytes)
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn read_f32(&self, out: &mut [f32]) -> Result<(), Error> {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
@@ -453,16 +512,19 @@ impl<D: Device> Drop for DeviceBuffer<D> {
 }
 
 /// Reusable device buffers. `allocate` zeroes each one it returns.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct BufferPool<D: Device> {
     free: Vec<DeviceBuffer<D>>,
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl<D: Device> Default for BufferPool<D> {
     fn default() -> Self {
         Self { free: Vec::new() }
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl<D: Device> BufferPool<D> {
     pub fn new() -> Self {
         Self::default()
@@ -480,35 +542,13 @@ impl<D: Device> BufferPool<D> {
     pub fn release(&mut self, buffer: DeviceBuffer<D>) {
         self.free.push(buffer);
     }
-
-    pub fn clear(&mut self) {
-        self.free.clear();
-    }
-
-    pub fn trim(&mut self, max_buffers: usize) {
-        self.free.truncate(max_buffers);
-    }
 }
 
 /// A backend module's buffer types and cached entry points.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 macro_rules! backend_api {
-    ($ctx:ty, $kernel:ty) => {
-        pub type DeviceBuffer = $crate::device::DeviceBuffer<$ctx>;
+    ($ctx:ty) => {
         pub type BufferPool = $crate::device::BufferPool<$ctx>;
-
-        /// The process-wide context, opened on first use.
-        pub fn cached_context() -> Result<&'static $ctx, $crate::Error> {
-            $crate::device::cached_context()
-        }
-
-        /// Compile `source` and resolve `entry`, once per process.
-        pub fn cached_source_kernel(
-            source: &'static str,
-            entry: &'static str,
-        ) -> Result<$kernel, $crate::Error> {
-            $crate::device::cached_source::<$ctx>(source, entry)
-        }
     };
 }
 #[cfg(any(feature = "cuda", feature = "rocm"))]

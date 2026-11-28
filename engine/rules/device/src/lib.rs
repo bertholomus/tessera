@@ -1,11 +1,6 @@
 //! Device headers for recipe kernels, and the import scanner.
 
 pub mod abi;
-pub mod arx;
-mod attend;
-pub mod calib;
-#[cfg(test)]
-mod calib_test;
 mod flatten;
 #[cfg(test)]
 mod flatten_test;
@@ -14,16 +9,10 @@ mod forms_test;
 pub mod layout;
 #[cfg(test)]
 mod layout_test;
-mod moe;
-pub mod p2p;
 pub mod proxy;
 #[cfg(test)]
 mod proxy_test;
 pub mod resident;
-pub mod sums;
-pub mod whole;
-#[cfg(test)]
-mod whole_test;
 
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
@@ -31,55 +20,31 @@ pub use tessera_gpukit::backend::Backend;
 
 pub(crate) use layout::EDITION;
 
-/// Default prefill step rows, and the end of fine buckets.
-pub const FAST_MAX_ROWS: usize = 2048;
-
 /// Non-CUDA backends skipped by CUDA-only rules.
 pub const CUDA_LACKS: &[tessera_lower::Backend] =
     &[tessera_lower::Backend::Metal, tessera_lower::Backend::Rocm];
 
-/// Bytes of `prim::Timing` (`enabled`, `waited`, `moved`, `t0`, `t1`).
-pub(crate) const TIMING_BYTES: usize = 40;
-
-pub(crate) fn write_timed<D: tessera_gpukit::device::Device>(ctx: &D, ptr: u64, on: bool) {
-    let _ = ctx.upload(ptr, &u64::from(on).to_ne_bytes());
-}
-
-/// Reads `[waited, moved]` ticks at `ptr`, returning seconds since `last`.
-pub(crate) fn read_ticks<D: tessera_gpukit::device::Device>(
-    ctx: &D,
-    ptr: u64,
-    last: &mut [u64; 2],
-) -> Result<[f64; 2], resident::Error> {
-    ctx.finish()?;
-    let mut raw = [0u8; 16];
-    ctx.download(ptr, &mut raw)?;
-    let words = raw.as_chunks::<8>().0;
-    let now = [u64::from_ne_bytes(words[0]), u64::from_ne_bytes(words[1])];
-    let ticks = ctx.ticks();
-    let spent = [0, 1].map(|i| now[i].wrapping_sub(last[i]) as f64 / ticks);
-    *last = now;
-    Ok(spent)
-}
-
+/// Non-ROCm backends skipped by ROCm-only rules.
+pub const ROCM_LACKS: &[tessera_lower::Backend] =
+    &[tessera_lower::Backend::Metal, tessera_lower::Backend::Cuda];
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 
-/// Registers a CUDA rule, from a `check` or a proposer.
+#[doc(hidden)]
 #[macro_export]
-macro_rules! cuda_rule {
-    ($name:literal, $propose:path, why = $why:path) => {
-        $crate::__lower::rule!($name, $propose, why = $why, lacks = $crate::CUDA_LACKS);
+macro_rules! device_rule {
+    ($lacks:path, $name:literal, $propose:path, why = $why:path) => {
+        $crate::__lower::rule!($name, $propose, why = $why, lacks = $lacks);
     };
-    ($name:literal, $propose:path) => {
+    ($lacks:path, $name:literal, $propose:path) => {
         const _: () = {
             fn why(_: &$crate::__lower::Tree, _: $crate::__lower::T) -> Option<String> {
                 None
             }
-            $crate::cuda_rule!($name, $propose, why = why);
+            $crate::device_rule!($lacks, $name, $propose, why = why);
         };
     };
-    ($name:literal, check = $check:path) => {
+    ($lacks:path, $name:literal, check = $check:path) => {
         const _: () = {
             use $crate::__lower::{Draft, T, Tree};
             fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -88,8 +53,24 @@ macro_rules! cuda_rule {
             fn why(tree: &Tree, at: T) -> Option<String> {
                 $check(tree, at)?.err()
             }
-            $crate::cuda_rule!($name, propose, why = why);
+            $crate::device_rule!($lacks, $name, propose, why = why);
         };
+    };
+}
+
+/// Registers a CUDA rule, from a `check` or a proposer.
+#[macro_export]
+macro_rules! cuda_rule {
+    ($($tt:tt)*) => {
+        $crate::device_rule!($crate::CUDA_LACKS, $($tt)*);
+    };
+}
+
+/// Registers a ROCm rule, from a `check` or a proposer.
+#[macro_export]
+macro_rules! rocm_rule {
+    ($($tt:tt)*) => {
+        $crate::device_rule!($crate::ROCM_LACKS, $($tt)*);
     };
 }
 
@@ -108,8 +89,30 @@ pub fn flatten_for(backend: Backend, name: &str, kernel: &str) -> &'static str {
     )
 }
 
-pub(crate) fn flatten_cuda(name: &str, kernel: &str) -> &'static str {
-    flatten_for(Backend::Cuda, name, kernel)
+/// Prefixes CUDA text with `#define` overrides when non-empty.
+pub fn cuda_prefixed<'a>(
+    base: &'static str,
+    defs: impl IntoIterator<Item = (&'a str, usize)>,
+) -> &'static str {
+    let items: Vec<(String, String)> = defs
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if items.is_empty() {
+        return base;
+    }
+    let prefix = tessera_lower::define_prefix(items.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .expect("valid cuda define");
+    tessera_lower::prefixed(&prefix, base)
+}
+
+/// Static CUDA source with optional `#define NAME VAL` overrides.
+pub fn cuda_source_with<'a>(
+    base: &'static str,
+    entry: &'static str,
+    defs: impl IntoIterator<Item = (&'a str, usize)>,
+) -> tessera_lower::Source {
+    tessera_lower::Source::cuda(cuda_prefixed(base, defs), entry)
 }
 
 /// A name a kernel may import after `<tessera/1/`.

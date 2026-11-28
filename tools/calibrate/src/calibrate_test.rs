@@ -36,19 +36,49 @@ fn grid_reaches_rules() {
     let device_rules = [
         "trellis_mma",
         "trellis_metal",
+        "delta_metal",
+        "conv_metal",
+        "mm_metal",
+        "lanes_metal",
+        "tiled_metal",
+        "stacked_metal",
+        "argmax_metal",
+        "batched_metal",
+        "neighbours_metal",
+        "flash_sunk_metal",
+        "indexer_metal",
+        "conv_span",
+        "flash_sunk",
+        "listed_split",
+        "block_metal",
+        "moe_metal",
         "fast_gemv",
         "fast_mm",
+        "fast_mm_bf128",
         "fast_mm_mx8",
         "fast_stacked",
+        "stacked_fused",
         "fast_mla_attend",
+        "fast_mla_attend_64",
         "fast_gqa_attend",
+        "attn_metal",
+        "mla_metal",
         "fast_indexer",
         "picked_trellis",
+        "picked_trellis_metal",
         "picked_bf16",
+        "rocm_gemv",
+        "rocm_mm",
+        "rocm_trellis_mma",
+        "flash_packed_cuda",
+        "flash_packed_rocm",
     ];
-    // The grid's trellis experts reach picked trellis on CUDA.
+    // The grid reaches picked trellis on CUDA and Metal.
     let cuda = device.platform.backend == "cuda";
-    let device_only = |name| device_rules.contains(&name) && !(cuda && name == "picked_trellis");
+    let metal = device.platform.backend == "metal";
+    let picked_match =
+        |name| (cuda && name == "picked_trellis") || (metal && name == "picked_trellis_metal");
+    let device_only = |name| device_rules.contains(&name) && !picked_match(name);
     let skipped = |r: &&&tessera_lower::Rule| r.name.starts_with("cpu_") || device_only(r.name);
     for rule in rules().iter().filter(|r| !skipped(r)) {
         let ran = timed.iter().any(|(step, _)| step.rule == rule.name);
@@ -275,6 +305,12 @@ fn sweep_follows_rows() {
     assert!(points.iter().all(|p| p.seconds > 0.0 && p.bytes > 0));
     let table = crate::sweep::table(&points, Rows);
     assert!(table.contains("least timed time per Rows"), "{table}");
+
+    let mut knobs = tessera_lower::Knobs::default();
+    knobs.parse("tiled:band=16").unwrap();
+    let tuned =
+        crate::sweep::points_with(&mut s, Rows, &[4, 16], &settings(), &knobs, false).unwrap();
+    assert_eq!(tuned.len(), 2);
 }
 
 /// Zipf routing yields distinct ids and higher skew than uniform.

@@ -1,13 +1,14 @@
 //! DFlash speculative decoding: cached drafter and verify loop.
 
-use crate::ranks::open_rank;
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{D2dCopy, SpecReq, TapsIn, fill_d2d, run_speculate, spec_entry};
-use crate::{Engine, Error, Event, Place};
+use crate::spec_loop::{D2dCopy, SpecReq, fill_d2d, run_speculate, spec_entry};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::{Error as CommError, Transport};
+use tessera_engine_hooks::{
+    Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, stored_device,
+};
 use tessera_graph::DimName::{Context, Embedding, Rows, Segments, Seqs};
 use tessera_graph::{DType, Graph, Role};
 use tessera_interp::Tensor;
@@ -48,6 +49,10 @@ impl Sum for SharedSum {
         self.0.borrow().carries(wire)
     }
 
+    fn shares_bus(&self) -> bool {
+        self.0.borrow().shares_bus()
+    }
+
     fn gather(
         &mut self,
         from: u64,
@@ -57,6 +62,34 @@ impl Sum for SharedSum {
         rows: usize,
     ) -> Result<bool, RunError> {
         self.0.borrow_mut().gather(from, to, part, total, rows)
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        len: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .reduce_scatter(from, to, start, len, total, wire)
+    }
+
+    fn gather_rows(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        part: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .gather_rows(from, to, start, part, total, wire)
     }
 
     fn capturable(&self) -> bool {
@@ -117,7 +150,11 @@ pub(crate) struct DraftCore {
     pub plans: Cache,
     pub context: usize,
     pub slots: usize,
-    pub lanes: Option<crate::lanes::Lanes>,
+    pub lanes: Option<Lanes>,
+    pub min_pool_pages: usize,
+    pub max_pool_pages: usize,
+    pub first_rows: u64,
+    pub init_wants: Wants,
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
@@ -145,6 +182,12 @@ impl DraftCore {
         if let Some(place) = place {
             device = place.device(device);
         }
+        let (alloc_rows, min_pool_pages, max_pool_pages) =
+            crate::dynamic_kv_bounds(recipe, slots, context, &device);
+        let device = match alloc_rows {
+            Some(rows) => device.with_kept_alloc(Some(rows)),
+            None => device,
+        };
         let mut plans = Cache::default();
         let first = [
             (Seqs, slots as u64),
@@ -157,10 +200,11 @@ impl DraftCore {
         let pool = plan.pool_pages;
         let lanes = lanes.map(|(table, page)| {
             let pages = if pool > 0 { pool } else { table.len };
-            crate::lanes::Lanes::new(page, table.len, slots, pages)
+            Lanes::new(page, table.len, slots, pages)
         });
         let mut runner = run(plan.clone())?;
-        let device = crate::ranks::stored_device(runner.as_mut(), recipe, settings, place, true)?;
+        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
+            .with_kept_alloc(alloc_rows);
         Ok(Self {
             graph,
             runner,
@@ -169,10 +213,62 @@ impl DraftCore {
             context,
             slots,
             lanes,
+            min_pool_pages,
+            max_pool_pages,
+            first_rows,
+            init_wants: wants,
             profile: settings.profile,
             launches: 0,
             label,
         })
+    }
+
+    /// Resizes drafter physical paged KV pool, preserving live pages.
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        let Some(lanes) = &self.lanes else {
+            return Ok(0);
+        };
+        let cur = lanes.pages();
+        let page = lanes.page;
+        let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
+        if new_pages == cur {
+            return Ok(cur);
+        }
+        let new_rows = new_pages * page;
+        let old_device = self.device.clone();
+        self.device = self.device.clone().with_kept_alloc(Some(new_rows));
+        self.plans.clear();
+        let first = [
+            (Seqs, self.slots as u64),
+            (Rows, self.first_rows),
+            (Context, self.first_rows),
+            (Segments, 1),
+        ];
+        let res = self
+            .plans
+            .wanting(
+                &self.graph,
+                0,
+                self.init_wants,
+                &first,
+                &[Context, Segments],
+                &self.device,
+            )
+            .map(|(p, _)| p.clone())
+            .map_err(Error::from)
+            .and_then(|plan| {
+                self.runner.replan(&plan)?;
+                Ok(())
+            });
+        if let Err(e) = res {
+            self.device = old_device;
+            self.plans.clear();
+            return Err(e);
+        }
+        if let Some(lanes) = &mut self.lanes {
+            lanes.set_pool(new_pages);
+        }
+        Ok(new_pages)
     }
 
     pub(crate) fn exec_tap(
@@ -183,6 +279,17 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
+        if self.slots == 1
+            && let Some(lanes) = &self.lanes
+            && lanes.pages() < self.max_pool_pages
+            && let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context)
+        {
+            let need = (ctx as usize).div_ceil(lanes.page);
+            if need > lanes.pages() {
+                let target = (lanes.pages() * 2).max(need).min(self.max_pool_pages);
+                self.resize_kv_pool(target)?;
+            }
+        }
         let (plan, bound) = self.plans.wanting(
             &self.graph,
             0,
@@ -257,6 +364,9 @@ macro_rules! draft_methods {
         impl $ty {
             /// This rank's `(axis, first, count)` slice of `at`, if split.
             pub fn share(&self, at: u32) -> Option<(u32, usize, usize)> {
+                if self.core.runner.base().has_extra_weight(at) {
+                    return None;
+                }
                 self.core.runner.plan().share(at)
             }
 
@@ -294,10 +404,6 @@ macro_rules! draft_methods {
 
             pub fn slots(&self) -> usize {
                 self.core.slots
-            }
-
-            pub fn device(&self) -> String {
-                self.core.runner.device()
             }
         }
     };
@@ -475,10 +581,6 @@ impl Drafter {
         self.tap_width
     }
 
-    pub fn mask_token(&self) -> u32 {
-        self.mask_token
-    }
-
     /// Sliding attention window in tokens, if configured.
     pub fn sliding_window(&self) -> Option<usize> {
         self.sliding_window
@@ -596,7 +698,7 @@ impl Drafter {
             (Rows, filled as u64),
             (
                 Context,
-                crate::context_bucket(start + self.block, self.core.context),
+                context_bucket(start + self.block, self.core.context),
             ),
             (Segments, 1),
         ];
@@ -607,7 +709,7 @@ impl Drafter {
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
-    target: &'a mut Engine,
+    target: &'a mut dyn Hooks,
     drafter: &'a mut Drafter,
     spec_len: SpecLen,
     prefill_chunk: Option<usize>,
@@ -615,7 +717,7 @@ pub struct Speculate<'a> {
 
 impl<'a> Speculate<'a> {
     /// Pairs a tapped target engine with its DFlash drafter.
-    pub fn new(target: &'a mut Engine, drafter: &'a mut Drafter) -> Result<Self, Error> {
+    pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
         let width = target.tap_width().ok_or(Error::Taps)?;
         if width != drafter.tap_width() {
             return Err(Error::Rows);
@@ -628,23 +730,17 @@ impl<'a> Speculate<'a> {
             prefill_chunk: None,
         })
     }
-
-    /// Configures adaptive or truncated draft length selection.
-    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.spec_len = spec_len;
-        self
-    }
 }
 
 spec_entry!(
     Speculate<'a>,
     SpecLen,
-    spec_len,
+    spec_len => with_spec_len,
     |s, target, req, spec, emit| run_dflash_req(target, s.drafter, req, spec, emit)
 );
 
 fn run_dflash_req(
-    target: &mut Engine,
+    target: &mut dyn Hooks,
     drafter: &mut Drafter,
     req: SpecReq,
     spec: SpecLen,

@@ -5,20 +5,24 @@ use crate::batch_spec::{
     drive_step, notify_kept, prefill_len, queue_request, retire_finished, retire_from, verify_rows,
 };
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
-use crate::kept::Kept;
 use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
-use crate::schedule::Sink;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{TapsBuf, TapsIn, span};
+use crate::spec_loop::span;
 use crate::speculate::Drafter;
-use crate::{Engine, Error, Request, Row};
+use interleave::{Cooldown, Interleave, Work};
 use std::collections::VecDeque;
+use tessera_engine_hooks::Kept;
+use tessera_engine_hooks::Sink;
+use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::{Error, Head, Hooks, Request, Row, TapsBuf, TapsIn};
+use tessera_lower::Wants;
+
+mod interleave;
+#[cfg(test)]
+mod interleave_test;
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
-
-/// Minimum remaining tokens to promote a sole survivor to DFlash.
-pub(crate) const PROMOTE_MIN_REM: usize = 8;
 
 /// Optional DFlash peer for solo and tail acceleration.
 pub(crate) struct DualPeer<'a> {
@@ -27,6 +31,14 @@ pub(crate) struct DualPeer<'a> {
     pub(crate) d_width: usize,
     pub(crate) m_width: usize,
     pub(crate) block: usize,
+}
+
+impl DualPeer<'_> {
+    /// Appends `count` rows of `d_all` from `first`.
+    pub(crate) fn push_rows(&self, buf: &mut Vec<f32>, d_all: &[f32], first: usize, count: usize) {
+        let w = self.d_width;
+        push_tail(buf, &d_all[first * w..(first + count) * w], w);
+    }
 }
 
 /// Appends `src` rows to `buf`, keeping at most `DFLASH_TAIL_WIN` rows.
@@ -48,35 +60,119 @@ pub(crate) fn push_tail(buf: &mut Vec<f32>, src: &[f32], width: usize) {
 }
 
 impl<'a> BatchMtp<'a> {
-    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let (Some(kept), Some(t_lanes)) = (&mut self.core.kept, &mut self.core.target.lanes) else {
-            return Ok(());
+    pub(crate) fn max_pool_pages(&self) -> usize {
+        if self.drafter.lanes().is_some() {
+            self.core
+                .target
+                .max_pool_pages()
+                .min(self.drafter.max_pool_pages())
+        } else {
+            self.core.target.max_pool_pages()
+        }
+    }
+
+    pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
+        let Some(kept) = &self.core.kept else {
+            return Ok(false);
         };
-        let mut d_lanes = self.drafter.lanes_mut();
-        kept.grow_rows_with(rows, |slot, pages| {
-            t_lanes.set(slot, pages);
-            if let Some(dl) = d_lanes.as_deref_mut() {
-                dl.set(slot, pages);
+        let cur = kept.pool_pages();
+        let max = self.max_pool_pages();
+        if cur >= max || min_pages <= cur {
+            return Ok(false);
+        }
+        let target = (cur * 2).max(min_pages).min(max);
+        let got = self.core.target.resize_kv_pool(target)?;
+        if self.drafter.lanes().is_some()
+            && let Err(e) = self.drafter.resize_kv_pool(got)
+        {
+            let _ = self.core.target.resize_kv_pool(cur);
+            return Err(e);
+        }
+        if let Some(kept) = &mut self.core.kept {
+            kept.expand(got);
+        }
+        Ok(got > cur)
+    }
+
+    pub(crate) fn maybe_shrink_kv_pool(&mut self) {
+        if !self.active.is_empty() || !self.prefilling.is_empty() || !self.core.waiting.is_empty() {
+            return;
+        }
+        let Some(kept) = &self.core.kept else {
+            return;
+        };
+        let min = self.core.target.min_pool_pages();
+        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+            return;
+        }
+        if self.core.target.resize_kv_pool(min).is_ok() {
+            if self.drafter.lanes().is_some() {
+                let _ = self.drafter.resize_kv_pool(min);
             }
+            if let Some(kept) = &mut self.core.kept {
+                kept.shrink(min);
+            }
+        }
+    }
+
+    fn with_page_growth(
+        &mut self,
+        mut grow: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        loop {
+            match grow(self) {
+                Ok(()) => return Ok(()),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
+                    let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let max = self.max_pool_pages();
+                    if cur >= max {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                    let target = (cur * 2).max(cur + extra).min(max);
+                    if !self.grow_kv_pool(target)? {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.with_page_growth(|this| {
+            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
+            else {
+                return Ok(());
+            };
+            let mut d_lanes = this.drafter.lanes_mut();
+            kept.grow_rows_with(rows, |slot, pages| {
+                t_lanes.set(slot, pages);
+                if let Some(dl) = d_lanes.as_deref_mut() {
+                    dl.set(slot, pages);
+                }
+            })
         })
     }
 
     pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
-        let (Some(kept), Some(t_lanes)) = (&mut self.core.kept, &mut self.core.target.lanes) else {
-            return Ok(());
-        };
-        if let Some(pages) = kept.grow(slot, need)? {
-            t_lanes.set(slot, pages);
-            if let Some(dl) = self.drafter.lanes_mut() {
-                dl.set(slot, pages);
+        self.with_page_growth(|this| {
+            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
+            else {
+                return Ok(());
+            };
+            if let Some(pages) = kept.grow(slot, need)? {
+                t_lanes.set(slot, pages);
+                if let Some(dl) = this.drafter.lanes_mut() {
+                    dl.set(slot, pages);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Pairs a dual-tapped target with DFlash and MTP drafters.
     pub fn new_dual(
-        target: &'a mut Engine,
+        target: &'a mut dyn Hooks,
         dflash: &'a mut Drafter,
         drafter: &'a mut MtpDrafter,
         depth: usize,
@@ -169,7 +265,7 @@ impl<'a> BatchMtp<'a> {
     ) -> Result<(Vec<f32>, Vec<f32>), Error> {
         let peer = self.dual.as_ref().expect("dual peer");
         let total = peer.d_width + peer.m_width;
-        let raw = taps.into_host(&*self.core.target.runner, total)?;
+        let raw = taps.into_host(self.core.target.runner(), total)?;
         Ok(split_taps(&raw, rows, peer.d_width, peer.m_width))
     }
 
@@ -180,7 +276,7 @@ impl<'a> BatchMtp<'a> {
         match taps {
             TapsBuf::Host(v) => Ok(take_cols(v, rows, total, 0, peer.d_width)),
             TapsBuf::Device { slot, .. } => {
-                let raw = self.core.target.runner.read(*slot)?;
+                let raw = self.core.target.runner().read(*slot)?;
                 let floats = raw.floats().map_err(tessera_run::Error::from)?;
                 Ok(take_cols(floats, rows, total, 0, peer.d_width))
             }
@@ -220,7 +316,7 @@ impl<'a> BatchMtp<'a> {
         let (d_all, m_all) = self.split_dual_taps(taps, rows.len())?;
         let d_width = self.dual.as_ref().expect("dual peer").d_width;
         let m_width = self.drafter.hidden();
-        let ranked = self.core.target.control.is_some();
+        let ranked = self.core.target.rank().is_some();
         let (accepted, committed, done) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
         self.active[0].history.extend_from_slice(&committed);
@@ -288,8 +384,19 @@ impl<'a> BatchMtp<'a> {
     }
 }
 
-/// Headroom rows reserved before admitting another paged request.
-pub(crate) const PAGE_HEADROOM: usize = 2048;
+fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
+    match buf {
+        TapsBuf::Device { addr, .. } => TapsIn::Device {
+            addr: *addr + (row_off * width * 4) as u64,
+            rows,
+            stride: 0,
+        },
+        TapsBuf::Host(v) => {
+            let lo = row_off * width;
+            TapsIn::Host(&v[lo..lo + rows * width])
+        }
+    }
+}
 
 struct DFlashPrefill {
     slot: u32,
@@ -297,6 +404,23 @@ struct DFlashPrefill {
     sink: Option<Sink>,
     pos: usize,
     d_base: usize,
+}
+
+impl DFlashPrefill {
+    fn rem(&self) -> usize {
+        self.request.tokens.len() - self.pos
+    }
+
+    fn is_sampled_final(&self) -> bool {
+        !self.request.sampling.greedy() && self.rem() == 1
+    }
+}
+
+struct PrefillSlice {
+    seq: DFlashPrefill,
+    pos0: usize,
+    off: usize,
+    len: usize,
 }
 
 struct DFlashSeq {
@@ -328,12 +452,13 @@ pub struct BatchDFlash<'a> {
     reuse: bool,
     admitted_skips: VecDeque<usize>,
     prefilling: VecDeque<DFlashPrefill>,
+    interleave: Box<dyn Interleave>,
     active: Vec<DFlashSeq>,
 }
 
 impl<'a> BatchDFlash<'a> {
     /// Pairs a multi-slot tapped target engine with its DFlash drafter.
-    pub fn new(target: &'a mut Engine, drafter: &'a mut Drafter) -> Result<Self, Error> {
+    pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
         let width = target.draft_taps()?;
         if width != drafter.tap_width() {
             return Err(Error::Rows);
@@ -353,6 +478,7 @@ impl<'a> BatchDFlash<'a> {
             reuse: false,
             admitted_skips: VecDeque::new(),
             prefilling: VecDeque::new(),
+            interleave: Box::new(Cooldown::default()),
             active: Vec::new(),
         })
     }
@@ -424,8 +550,9 @@ impl<'a> BatchDFlash<'a> {
                 d_base,
             });
         }
-        if !self.prefilling.is_empty() {
-            self.prefill_step()?;
+        if self.interleave.prefill(self.work()) {
+            let rows = self.prefill_step()?;
+            self.interleave.fed(rows, self.work());
         }
         self.active.sort_by_key(|s| s.seq.slot);
         if !self.active.is_empty() {
@@ -437,49 +564,32 @@ impl<'a> BatchDFlash<'a> {
         Ok(())
     }
 
-    fn prefill_step(&mut self) -> Result<(), Error> {
-        let mut seq = self.prefilling.pop_front().expect("prefill seq");
-        let n = seq.request.tokens.len();
-        let pos0 = seq.pos;
-        let len = prefill_len(
-            n,
-            pos0,
-            self.core.prefill_chunk,
-            seq.request.sampling.greedy(),
-        );
-        let end = pos0 + len;
-        let mut rows = Vec::with_capacity(len);
-        span(
-            &mut rows,
-            seq.slot,
-            pos0,
-            seq.request.tokens[pos0..end].iter().copied(),
-        );
-        self.ensure_pages(&rows)?;
-        let wants = self.drafter.draft_wants();
-        if end < n {
-            let (_, taps) = self.core.target.step_taps_local(&rows)?;
-            if pos0 >= seq.d_base && end - seq.d_base + self.block <= self.draft_ctx {
-                self.drafter.run_taps(
-                    seq.slot,
-                    seq.request.tokens[end],
-                    end - seq.d_base,
-                    pos0 - seq.d_base,
-                    taps.as_in(),
-                    wants,
-                )?;
-            }
-            seq.pos = end;
-            self.prefilling.push_front(seq);
-            return Ok(());
+    fn work(&self) -> Work {
+        let least = self.prefilling.iter().map(|s| s.rem()).min();
+        Work {
+            prefilling: self.prefilling.len(),
+            active: self.active.len(),
+            least: least.unwrap_or(usize::MAX),
         }
-        let (mut act, taps, ended) =
+    }
+
+    fn finish_dflash_prefill(
+        &mut self,
+        seq: DFlashPrefill,
+        pos0: usize,
+        sampler: Sampler,
+        anchor: u32,
+        taps_in: TapsIn<'_>,
+        wants: Wants,
+    ) -> Result<(), Error> {
+        let (mut act, ended) =
             self.core
-                .finish_prefill(seq.slot, seq.request, seq.sink, &rows, 0, false)?;
+                .accept_prefill(seq.slot, seq.request, seq.sink, sampler, anchor);
         if ended {
             self.free_slot(act.slot, act.history);
             return Ok(());
         }
+        let n = act.start;
         let spec = self.spec_len.fresh();
         let mut last_lp = None;
         let room = act.room(self.core.max_ctx);
@@ -493,7 +603,7 @@ impl<'a> BatchDFlash<'a> {
                 act.anchor,
                 n - d_base,
                 pos0 - d_base,
-                taps.as_in(),
+                taps_in,
                 wants,
             )?;
             let (mut drafts, lp) = self.drafter.read_draft(&outs)?;
@@ -512,12 +622,137 @@ impl<'a> BatchDFlash<'a> {
         Ok(())
     }
 
+    fn prefill_sampled_finals(&mut self) -> Result<usize, Error> {
+        let mut ready = Vec::new();
+        let mut rest = VecDeque::with_capacity(self.prefilling.len());
+        while let Some(seq) = self.prefilling.pop_front() {
+            if seq.is_sampled_final() {
+                ready.push(seq);
+            } else {
+                rest.push_back(seq);
+            }
+        }
+        self.prefilling = rest;
+        ready.sort_by_key(|s| s.slot);
+        let mut rows = Vec::with_capacity(ready.len());
+        for seq in &ready {
+            span(&mut rows, seq.slot, seq.pos, [seq.request.tokens[seq.pos]]);
+        }
+        let picks: Vec<u32> = (0..rows.len() as u32).collect();
+        self.ensure_pages(&rows)?;
+        let (mut logits, vocab, raw_taps) =
+            self.core.target.logits_local(&rows, &picks, true, false)?;
+        let raw_taps = raw_taps.expect("taps were asked for");
+        let wants = self.drafter.draft_wants();
+        for (i, seq) in ready.into_iter().enumerate() {
+            let pos0 = seq.pos;
+            let mut sampler = Sampler::new(seq.request.sampling);
+            let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
+            let taps_in = taps_slice(&raw_taps, i, 1, self.tap_width);
+            self.finish_dflash_prefill(seq, pos0, sampler, anchor, taps_in, wants)?;
+        }
+        Ok(rows.len())
+    }
+
+    fn prefill_step(&mut self) -> Result<usize, Error> {
+        if self.prefilling.iter().any(DFlashPrefill::is_sampled_final) {
+            return self.prefill_sampled_finals();
+        }
+        let mut ordered: Vec<DFlashPrefill> = self.prefilling.drain(..).collect();
+        ordered.sort_by_key(|s| (s.rem(), s.slot));
+        let mut queue: VecDeque<DFlashPrefill> = ordered.into();
+        let mut budget = self.core.prefill_chunk;
+        let mut rows = Vec::new();
+        let mut packed = Vec::new();
+        while budget > 0 {
+            let Some(seq) = queue.pop_front() else {
+                break;
+            };
+            let n = seq.request.tokens.len();
+            let pos0 = seq.pos;
+            let len = prefill_len(n, pos0, budget, seq.request.sampling.greedy());
+            let off = rows.len();
+            span(
+                &mut rows,
+                seq.slot,
+                pos0,
+                seq.request.tokens[pos0..pos0 + len].iter().copied(),
+            );
+            budget -= len;
+            packed.push(PrefillSlice {
+                seq,
+                pos0,
+                off,
+                len,
+            });
+        }
+        self.prefilling = queue;
+        self.ensure_pages(&rows)?;
+        let need_taps = packed.iter().any(|s| {
+            let end = s.pos0 + s.len;
+            end == s.seq.request.tokens.len()
+                || (end > s.seq.d_base && end - s.seq.d_base + self.block <= self.draft_ctx)
+        });
+        if !need_taps {
+            self.core.target.fill_local(&rows)?;
+            for mut s in packed {
+                s.seq.pos = s.pos0 + s.len;
+                self.prefilling.push_back(s.seq);
+            }
+            return Ok(rows.len());
+        }
+        let picks: Vec<u32> = packed
+            .iter()
+            .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len())
+            .map(|s| (s.off + s.len - 1) as u32)
+            .collect();
+        let (ids, raw_taps) = if picks.is_empty() {
+            (Vec::new(), self.core.target.step_taps_only(&rows)?)
+        } else {
+            let (ids, taps) =
+                self.core
+                    .target
+                    .launch_local(&rows, &picks, Head::Full(None), true, false)?;
+            (ids, taps.expect("taps were asked for"))
+        };
+        let wants = self.drafter.draft_wants();
+        let mut pick_i = 0usize;
+        for mut s in packed {
+            let n = s.seq.request.tokens.len();
+            let end = s.pos0 + s.len;
+            if end < n {
+                if end > s.seq.d_base && end - s.seq.d_base + self.block <= self.draft_ctx {
+                    let start = s.pos0.max(s.seq.d_base);
+                    let skip = start - s.pos0;
+                    let taps_in = taps_slice(&raw_taps, s.off + skip, end - start, self.tap_width);
+                    self.drafter.run_taps(
+                        s.seq.slot,
+                        s.seq.request.tokens[end],
+                        end - s.seq.d_base,
+                        start - s.seq.d_base,
+                        taps_in,
+                        wants,
+                    )?;
+                }
+                s.seq.pos = end;
+                self.prefilling.push_back(s.seq);
+            } else {
+                let anchor = ids[pick_i];
+                pick_i += 1;
+                let sampler = Sampler::new(s.seq.request.sampling);
+                let taps_in = taps_slice(&raw_taps, s.off, s.len, self.tap_width);
+                self.finish_dflash_prefill(s.seq, s.pos0, sampler, anchor, taps_in, wants)?;
+            }
+        }
+        Ok(rows.len())
+    }
+
     fn verify_and_draft(&mut self) -> Result<(), Error> {
         let s_count = self.active.len();
         let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
         self.ensure_pages(&rows)?;
         let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
-        let ranked = self.core.target.control.is_some();
+        let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DFlashJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
         for (i, &(off, k)) in spans.iter().enumerate() {
@@ -561,18 +796,7 @@ impl<'a> BatchDFlash<'a> {
         }
         let wants = self.drafter.draft_wants();
         for job in jobs {
-            let taps_in = match &raw_taps {
-                TapsBuf::Device { addr, .. } => TapsIn::Device {
-                    addr: *addr + (job.tap_row_off * self.tap_width * 4) as u64,
-                    rows: job.commit,
-                    stride: 0,
-                },
-                TapsBuf::Host(v) => {
-                    let lo = job.tap_row_off * self.tap_width;
-                    let hi = lo + job.commit * self.tap_width;
-                    TapsIn::Host(&v[lo..hi])
-                }
-            };
+            let taps_in = taps_slice(&raw_taps, job.tap_row_off, job.commit, self.tap_width);
             let outs = self
                 .drafter
                 .run_taps(job.slot, job.anchor, job.d_new, job.d_old, taps_in, wants)?;
@@ -613,27 +837,21 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        while let Some((req, _)) = self.core.waiting.front() {
-            let limit = self.admit_limit(req.tokens.len());
-            let (slot, skip) = if let Some(kept) = &mut self.core.kept {
-                if self.core.target.lanes.is_some() {
-                    let busy =
-                        !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-                    let pool = kept.totals().pool;
-                    let free_rows = pool.size.saturating_sub(pool.active);
-                    if busy && free_rows < req.tokens.len() + PAGE_HEADROOM {
-                        break;
-                    }
-                }
-                let Some((slot, skip)) = kept.admit(&req.tokens, limit) else {
-                    break;
-                };
-                (slot, skip)
-            } else {
-                let Some(slot) = self.core.free.pop() else {
-                    break;
-                };
-                (slot, 0)
+        let reuse = self.reuse;
+        while !self.core.waiting.is_empty() {
+            let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
+            let gated = self.core.target.lanes().is_some();
+            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, toks| {
+                kept.admit(
+                    toks,
+                    if reuse {
+                        toks.len().saturating_sub(1)
+                    } else {
+                        0
+                    },
+                )
+            }) else {
+                break;
             };
             self.admitted_skips.push_back(skip);
             out.push(self.core.pop_admitted(slot, 0));

@@ -1,5 +1,8 @@
 //! `tesserax [--recipe <src>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>`.
 
+mod check;
+#[cfg(test)]
+mod check_test;
 mod fetch;
 mod mcp;
 #[cfg(test)]
@@ -10,6 +13,9 @@ mod size;
 mod source;
 #[cfg(test)]
 mod source_test;
+mod surface;
+#[cfg(test)]
+mod surface_test;
 mod task;
 mod teleport;
 #[cfg(test)]
@@ -31,13 +37,20 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--mo
   size [--ctx <tokens>] [--slots <n>] [--boot]
                  print the memory the model needs and this machine has, as
                  JSON. --boot loads it and runs one step to measure
+  check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
+                 compile planned or standalone CUDA kernels offline with NVRTC and ptxas
   teleport [--from <dir>] [--root <dir>] <user@host | local>...
                  copy this build to other machines over ssh
-  --version      print version, commit, target and GPU features";
+  --version      print version, commit, target and GPU features
+  --cli-json     print the commands, flags and words as JSON";
 
 fn run(given: &[String]) -> Result<(), Stop> {
     if given == ["--version"] {
         println!("{}", version::line());
+        return Ok(());
+    }
+    if given == ["--cli-json"] {
+        println!("{:#}", surface::json());
         return Ok(());
     }
     let (origin, args) = split(given)?;
@@ -53,6 +66,7 @@ fn run(given: &[String]) -> Result<(), Stop> {
         ("mcp", _) => mcp::run(origin, rest),
         ("teleport", _) => teleport::run(rest),
         ("size", _) => size::run(origin, rest),
+        ("check-kernels", _) => check::run(origin, rest),
         ("-h" | "--help" | "help", _) => Err(Stop::Usage),
         // Other words are a prompt for the default model.
         _ if origin.is_none() => task::route(&args),

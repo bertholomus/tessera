@@ -8,16 +8,13 @@ use crate::api::{self, Api, Call, Handle};
 use crate::backend::Backend;
 use crate::cache;
 use crate::device::Device;
-use crate::platform::{self, Asked, Platform};
+use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
 
 pub use crate::api::ContextConfig;
 
 /// A HIP device plus a cache of loaded modules.
 pub type Context = api::Context<Runtime>;
-pub type Module = api::Module<Runtime>;
-pub type Kernel = api::Kernel<Runtime>;
-pub type Graph = api::Graph<Runtime>;
 
 /// `warpSize`, asked once, and the platform, built once.
 pub struct Own {
@@ -91,12 +88,12 @@ impl Context {
                     driver: format!("{}.{}", v / 10_000_000, (v / 100_000) % 100),
                     limits: self.limits(),
                     units: attr(hip::ATTR_MULTIPROCESSOR_COUNT) as usize,
-                    bandwidth: platform::bandwidth(
+                    bandwidth: api::bandwidth(
                         attr(hip::ATTR_MEMORY_CLOCK_RATE),
                         attr(hip::ATTR_MEMORY_BUS_WIDTH),
                     ),
                     integrated,
-                    memory: platform::device_memory(total as u64, integrated),
+                    memory: api::device_memory(total as u64, integrated),
                 })
             })
             .clone()
@@ -115,6 +112,7 @@ impl Context {
             group_threads: 1024,
             compiler: true,
             pdl: false,
+            msl_bfloat: false,
         }
     }
 
@@ -247,19 +245,17 @@ impl Api for Runtime {
         self.check(code, "hipMemcpy to host")
     }
 
-    fn upload_async(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
+    fn upload_async(&self, ptr: u64, bytes: &[u8], stream: Handle) -> Result<(), Error> {
         let (dst, src) = (ptr as *mut _, bytes.as_ptr().cast());
         let to = hip::MEMCPY_HOST_TO_DEVICE;
-        let code =
-            unsafe { (self.hip_memcpy_async)(dst, src, bytes.len(), to, std::ptr::null_mut()) };
+        let code = unsafe { (self.hip_memcpy_async)(dst, src, bytes.len(), to, stream) };
         self.check(code, "hipMemcpyAsync to device")
     }
 
-    fn download_async(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
+    fn download_async(&self, ptr: u64, bytes: &mut [u8], stream: Handle) -> Result<(), Error> {
         let (dst, src) = (bytes.as_mut_ptr().cast(), ptr as *const _);
         let to = hip::MEMCPY_DEVICE_TO_HOST;
-        let code =
-            unsafe { (self.hip_memcpy_async)(dst, src, bytes.len(), to, std::ptr::null_mut()) };
+        let code = unsafe { (self.hip_memcpy_async)(dst, src, bytes.len(), to, stream) };
         self.check(code, "hipMemcpyAsync to host")
     }
 
@@ -271,12 +267,37 @@ impl Api for Runtime {
         self.check(code, "hipMemcpyAsync")
     }
 
-    fn compile(ctx: &Context, source: &str) -> Result<Vec<u8>, Error> {
+    fn compile(ctx: &Context, name: &str, source: &str) -> Result<Vec<u8>, Error> {
+        Self::compile_with(ctx, name, source, &[])
+    }
+
+    fn compile_with(
+        ctx: &Context,
+        name: &str,
+        source: &str,
+        flags: &[&str],
+    ) -> Result<Vec<u8>, Error> {
         ctx.set_current()?;
         let arch = ctx.arch();
+        let compiler = hip::HIPRTC.version_tag();
+        let unit = match name.is_empty() {
+            true => "kernel.hip".into(),
+            false if name.contains('.') => name.to_string(),
+            false => format!("{name}.hip"),
+        };
+        let mut opts = vec!["-std=c++17"];
+        opts.extend_from_slice(flags);
         // Without --offload-arch, hiprtc targets the current device.
-        cache::current().load_or("rocm", &arch, "hsaco", &["-std=c++17"], source, |opts| {
-            hip::HIPRTC.compile(source, opts)
+        let key = cache::CacheKey {
+            backend: "rocm",
+            compiler: &compiler,
+            arch: &arch,
+            unit: &unit,
+            base: &opts,
+            source,
+        };
+        cache::current().load_or(key, "hsaco", |opts| {
+            hip::HIPRTC.compile(&unit, source, opts)
         })
     }
 }

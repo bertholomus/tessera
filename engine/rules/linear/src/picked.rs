@@ -20,6 +20,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree};
     launches = picked_launches,
     shape = Shape::Line(self.product.m * self.product.n),
     load = picked_load,
+    load_key = self.product.load_key(),
     unproven,
 )]
 pub(crate) struct Picked {
@@ -77,7 +78,15 @@ impl Picked {
             out_form,
             ..
         } = self.product;
-        let key: Variant = ("picked", 0, x_form.name(), form.name(), out_form.name(), 0);
+        let key: Variant = (
+            "picked",
+            0,
+            x_form.name(),
+            form.name(),
+            out_form.name(),
+            0,
+            0,
+        );
         let mut body = self.product.tree(key, || picked_ir(x_form, form, out_form));
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         let at = Expr::cast(Ty::U64, gid);

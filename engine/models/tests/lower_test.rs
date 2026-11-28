@@ -367,3 +367,137 @@ fn glm53_small_parity() {
         assert_eq!(got[0].indices().unwrap(), want);
     }
 }
+
+/// Kernel names of the steps that start in region `label`.
+fn kernels_at<'a>(plan: &'a Plan, labels: &[String], label: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for s in &plan.steps {
+        if labels[s.covers[0].0 as usize] == label {
+            out.push(s.kernel.name());
+        }
+    }
+    out
+}
+
+/// A scoped bar changes one layer and leaves the rest.
+#[test]
+fn scoped_bar_stays() {
+    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+    let sizes = [(Seqs, 4), (Rows, 1), (Context, 64)];
+    let labels = tessera_lower::labels(&g);
+    let device = Device::guess(&Settings::default());
+    let plan = lower(&g, 0, &sizes, &device).unwrap();
+    let attend = kernels_at(&plan, &labels, "layer.0.attention");
+    let kernel = *attend
+        .iter()
+        .find(|k| k.contains("attend"))
+        .expect("an attention kernel");
+    let text = format!(r#"{{"scoped": [{{"at": "layer.0.attention", "barred": ["{kernel}"]}}]}}"#);
+    let recipe: Recipe = serde_json::from_str(&text).unwrap();
+    let barred = lower(&g, 0, &sizes, &device.clone().with(&recipe)).unwrap();
+    assert!(!kernels_at(&barred, &labels, "layer.0.attention").contains(&kernel));
+    assert!(kernels_at(&barred, &labels, "layer.1.attention").contains(&kernel));
+}
+
+/// A picked kernel wins at its spot only.
+#[test]
+fn picks_stay() {
+    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+    let sizes = [(Seqs, 4), (Rows, 64), (Context, 64)];
+    let labels = tessera_lower::labels(&g);
+    let device = Device::guess(&Settings::default());
+    let lowered = |text: &str| {
+        let recipe: Recipe = serde_json::from_str(text).unwrap();
+        lower(&g, 0, &sizes, &device.clone().with(&recipe)).unwrap()
+    };
+    let chosen = kernels_at(&lowered("{}"), &labels, "layer.0.mlp").join("\", \"");
+    let other = lowered(&format!(r#"{{"barred": ["{chosen}"]}}"#));
+    let pick = kernels_at(&other, &labels, "layer.0.mlp")[0].to_string();
+    let plan = lowered(&format!(
+        r#"{{"scoped": [{{"at": "layer.0.mlp", "pick": "{pick}"}}]}}"#
+    ));
+    assert!(kernels_at(&plan, &labels, "layer.0.mlp").contains(&pick.as_str()));
+    assert!(!kernels_at(&plan, &labels, "layer.1.mlp").contains(&pick.as_str()));
+}
+
+/// Spot pins set KV forms for the named layer set.
+#[test]
+fn spot_pins_stay() {
+    let mut c = Config::qwen3_small();
+    c.stack.layers = 3;
+    let g = stepper::<Norm, Swiglu>(&c);
+    let sizes = [(Seqs, 4), (Rows, 1), (Context, 64)];
+    let text = r#"{"pins": {"spots": [{"at": "layer.0,2.attention", "kept": "bf16"}]}}"#;
+    let recipe: Recipe = serde_json::from_str(text).unwrap();
+    let device = Device::guess(&Settings::default()).with(&recipe);
+    let plan = lower(&g, 0, &sizes, &device).unwrap();
+    let forms: Vec<&str> = plan.kept.iter().map(|(_, s)| s.form.name()).collect();
+    assert_eq!(
+        forms,
+        ["bf16", "bf16", "f32", "f32", "bf16", "bf16"],
+        "{forms:?}"
+    );
+    // Scoped --dtype preserves per-weight named pins and covers layer sub-blocks.
+    let mut recipe = Recipe {
+        pins: Pins::all(BF16_FORM).pin("*.norm*", tessera_lower::form::F32_FORM),
+        ..Default::default()
+    };
+    recipe
+        .dtype
+        .push(tessera_lower::Dtype::parse("layer.0@norm=bf16").unwrap());
+    recipe.settle();
+    let l0 = recipe.pins.at("layer.0.attention");
+    assert_eq!(
+        l0.site_form(tessera_lower::Site::Norm).map(|f| f.name()),
+        Some("bf16")
+    );
+    assert_eq!(
+        l0.form(&[
+            tessera_graph::PathSeg::Field("layer".into()),
+            tessera_graph::PathSeg::Field("norm".into()),
+        ])
+        .name(),
+        "f32"
+    );
+}
+
+/// Spot wires pin the sums of the named layers only.
+#[test]
+fn spot_wires_stay() {
+    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+    let pins = Pins::all(BF16_FORM);
+    let tp = shard_mode(&g, &Parts::even(2), &pins.shares(&g), false)
+        .unwrap()
+        .graph;
+    let text = r#"{"spots": [["layer.0.*", "Bf16"]]}"#;
+    let wires: tessera_lower::Wires = serde_json::from_str(text).unwrap();
+    let pinned = wires.pin(tp);
+    let labels = tessera_lower::labels(&pinned);
+    let mut seen = Vec::new();
+    for (at, n) in pinned.nodes.iter().enumerate() {
+        if tessera_graph::sums_ranks(&n.op) {
+            seen.push((
+                labels[at].starts_with("layer.0."),
+                n.numerics.and_then(|m| m.wire),
+            ));
+        }
+    }
+    assert!(seen.iter().any(|s| s.0), "{seen:?}");
+    for (first, wire) in seen {
+        assert_eq!(wire, first.then_some(DType::Bf16));
+    }
+}
+
+/// Explain lists each costed way, the chosen one among them.
+#[test]
+fn variants_hold_chosen() {
+    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+    let sizes = [(Seqs, 4), (Rows, 64), (Context, 64)];
+    let device = Device::guess(&Settings::default());
+    let report = tessera_lower::explain(&g, 0, &sizes, &device).unwrap();
+    assert!(!report.variants.is_empty());
+    for v in &report.variants {
+        assert!(v.ways.len() > 1, "{v:?}");
+        assert!(v.ways.iter().any(|w| w.1 == v.chosen), "{v:?}");
+    }
+}

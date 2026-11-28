@@ -1,7 +1,7 @@
 //! Compiled kernels, shared by the GPU runners.
 
 use crate::Error;
-use crate::overrides;
+use crate::overrides::{self, Overrides};
 use crate::profile::format_attrs;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
@@ -41,20 +41,31 @@ fn launch_threads(step: &Step) -> u32 {
     step.launches().into_iter().map(threads).max().unwrap_or(1)
 }
 
-/// Resource counts and active CTAs/SM for each non-resident step.
+/// Resource counts and active CTAs/SM for each step.
 pub(crate) fn step_attrs<D: Device>(
     ctx: &D,
     plan: &Plan,
     kernels: &[D::Kernel],
     resident: &[bool],
+    files: Option<&Overrides<D::Kernel>>,
 ) -> Vec<Option<KernelAttrs>> {
     let mut out = Vec::with_capacity(plan.steps.len());
     for i in 0..plan.steps.len() {
-        let attr = match resident[i] {
-            true => None,
-            false => ctx.attrs(&kernels[i], launch_threads(&plan.steps[i]), 0),
+        let step = &plan.steps[i];
+        let (threads, shared) = match step.kernel.resident().filter(|_| resident[i]) {
+            Some(r) => (r.threads, r.shared),
+            None => {
+                let over = files.and_then(|f| f.launch(overrides::entry(&step.kernel.source())));
+                let threads = over
+                    .and_then(|l| l.threads)
+                    .unwrap_or_else(|| launch_threads(step));
+                let shared = over.and_then(|l| l.dynamic_shared).unwrap_or(
+                    u32::try_from(step.kernel.needs().dynamic_shared).unwrap_or(u32::MAX),
+                );
+                (threads, shared)
+            }
         };
-        out.push(attr);
+        out.push(ctx.attrs(&kernels[i], threads, shared));
     }
     out
 }
@@ -111,6 +122,12 @@ impl<T> Default for Kernels<T> {
     }
 }
 
+impl<T> Kernels<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.made.is_empty() && self.known.is_empty()
+    }
+}
+
 impl<T: Clone> Kernels<T> {
     /// `step`'s kernel, compiled once. True when generated.
     pub(crate) fn get(
@@ -120,8 +137,9 @@ impl<T: Clone> Kernels<T> {
         fixed: impl FnOnce(&'static str, &'static str) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
     ) -> Result<(T, bool), Error> {
-        // Printing a kernel is cheaper than writing its source.
-        let key = format!("{:?}", step.kernel);
+        // Key compiled and generated entries on source hash.
+        let (_, hash) = step.kernel.identity();
+        let key = format!("{:?}@{hash:016x}", step.kernel);
         if let Some(found) = self.known.get(&key) {
             return Ok(found.clone());
         }
@@ -133,7 +151,7 @@ impl<T: Clone> Kernels<T> {
             }
             Source::Made(body) => {
                 let group = group(step);
-                let at = format!("{}/{group}", body.entry);
+                let at = format!("{}/{group}/{hash:016x}", body.entry);
                 match self.made.get(&at) {
                     Some(compiled) => (compiled.clone(), true),
                     None => {

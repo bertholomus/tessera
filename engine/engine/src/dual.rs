@@ -2,10 +2,13 @@
 
 use crate::mtp_draft::{MtpDrafter, draft_mtp, flush_mtp};
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{SpecReq, TapsBuf, TapsIn, run_speculate, spec_entry};
+use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
 use crate::speculate::{Drafter, SpecStats};
-use crate::{Engine, Error, Event};
+use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::{Error, Event, Hooks, TapsBuf, TapsIn};
+
+mod switch;
 
 #[derive(Clone, Debug, PartialEq)]
 struct PendingProbe {
@@ -22,6 +25,8 @@ pub struct DualSelector {
     pub dwell: usize,
     pub margin: f64,
     pub probe_every: usize,
+    /// The drafter choice, by wire index.
+    switch: usize,
     use_mtp: bool,
     since: usize,
     mtp_streak: usize,
@@ -38,6 +43,7 @@ impl DualSelector {
             dwell: 8,
             margin: 0.15,
             probe_every: 4,
+            switch: DWELL,
             use_mtp: false,
             since: 0,
             mtp_streak: 0,
@@ -66,10 +72,12 @@ impl DualSelector {
 
     /// Returns a fresh selector for a new request.
     pub fn fresh(&self) -> Self {
-        Self::new(self.dflash.fresh(), self.mtp.fresh())
+        let mut fresh = Self::new(self.dflash.fresh(), self.mtp.fresh())
             .with_dwell(self.dwell)
             .with_margin(self.margin)
-            .with_probe(self.probe_every)
+            .with_probe(self.probe_every);
+        fresh.switch = self.switch;
+        fresh
     }
 
     /// Whether the selector currently favors MTP over DFlash.
@@ -98,16 +106,7 @@ impl DualSelector {
             self.since += 1;
             return (true, switched);
         }
-        let want_mtp = if self.since < self.dwell {
-            self.use_mtp
-        } else {
-            let (rm, rd) = self.rates();
-            if self.use_mtp {
-                rm * (1.0 + self.margin) >= rd
-            } else {
-                rm > rd * (1.0 + self.margin)
-            }
-        };
+        let want_mtp = SWITCHES[self.switch].want_mtp(self);
         let switched = want_mtp != self.use_mtp;
         if switched {
             self.use_mtp = want_mtp;
@@ -174,7 +173,8 @@ impl DualSelector {
         self.mtp.encode(w);
         w.u32(self.dwell as u32)
             .f64(self.margin)
-            .u32(self.probe_every as u32);
+            .u32(self.probe_every as u32)
+            .u32(self.switch as u32);
     }
 
     /// Decodes static selector settings sent by rank 0.
@@ -184,12 +184,14 @@ impl DualSelector {
         let dwell = r.u32()? as usize;
         let margin = r.f64()?;
         let probe_every = r.u32()? as usize;
-        Some(
-            Self::new(dflash, mtp)
-                .with_dwell(dwell)
-                .with_margin(margin)
-                .with_probe(probe_every),
-        )
+        let switch = r.u32()? as usize;
+        SWITCHES.get(switch)?;
+        let mut selector = Self::new(dflash, mtp)
+            .with_dwell(dwell)
+            .with_margin(margin)
+            .with_probe(probe_every);
+        selector.switch = switch;
+        Some(selector)
     }
 
     fn feed_probe(&mut self, committed: &[u32]) {
@@ -317,7 +319,7 @@ impl DualState {
     /// Proposes next drafts and returns any updated MTP cache watermark.
     pub(crate) fn draft(
         &mut self,
-        target: &mut Engine,
+        target: &mut dyn Hooks,
         dflash: &mut Drafter,
         mtp: &mut MtpDrafter,
         step: DualStep,
@@ -420,7 +422,7 @@ impl DualState {
 
 /// Dual-drafter speculative decoding combining DFlash and native MTP.
 pub struct DualSpeculate<'a> {
-    target: &'a mut Engine,
+    target: &'a mut dyn Hooks,
     dflash: &'a mut Drafter,
     mtp: &'a mut MtpDrafter,
     depth: usize,
@@ -431,7 +433,7 @@ pub struct DualSpeculate<'a> {
 impl<'a> DualSpeculate<'a> {
     /// Pairs a dual-tapped target engine with DFlash and MTP drafters.
     pub fn new(
-        target: &'a mut Engine,
+        target: &'a mut dyn Hooks,
         dflash: &'a mut Drafter,
         mtp: &'a mut MtpDrafter,
         depth: usize,
@@ -472,7 +474,7 @@ spec_entry!(
 );
 
 fn run_dual_req(
-    target: &mut Engine,
+    target: &mut dyn Hooks,
     dflash: &mut Drafter,
     mtp: &mut MtpDrafter,
     depth: usize,
@@ -496,7 +498,7 @@ fn run_dual_req(
         req,
         emit,
         |target, (dflash, mtp), pos, prompt, len, taps| {
-            let raw = taps.into_host(&*target.runner, total)?;
+            let raw = taps.into_host(target.runner(), total)?;
             let (d_taps, m_taps) = split_taps(&raw, len, d_width, m_width);
             let end = pos + len;
             if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
@@ -517,7 +519,7 @@ fn run_dual_req(
         },
         |target, _, pos, prompt, anchor, taps| {
             let len = prompt.len() - pos;
-            let raw = taps.into_host(&*target.runner, total)?;
+            let raw = taps.into_host(target.runner(), total)?;
             let (d_all, m_taps) = split_taps(&raw, len, d_width, m_width);
             let skip = drop_before.saturating_sub(pos);
             let (d_pending, d_ctx_pos) =
@@ -550,7 +552,7 @@ fn run_dual_req(
         },
         |target, _, st, _start, drafted, accepted, posterior, block_taps, stats| {
             let commit = 1 + accepted;
-            let raw = block_taps.into_host(&*target.runner, total)?;
+            let raw = block_taps.into_host(target.runner(), total)?;
             let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
             st.observe(
                 drafted,

@@ -1,11 +1,13 @@
 //! The choices lowering takes, as data a search can edit.
 
-use crate::form::{Load, Pins, Site, matches, named};
+use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
 use crate::rule::{Rule, gather};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use tessera_codegen::kept::{self, Layout};
-use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, sums_ranks};
+use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
 
 /// Operand precision a matrix unit may round to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,9 @@ pub struct Recipe {
     /// Kernels never to choose, by name.
     #[serde(default)]
     pub barred: Vec<String>,
+    /// Choices for the nodes of some regions only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped: Vec<Scoped>,
     /// How launches go to the device.
     #[serde(default)]
     pub launch: Launching,
@@ -65,6 +70,65 @@ pub struct Recipe {
     pub config: Option<String>,
 }
 
+/// Kernel choices for the nodes of the regions `at` names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scoped {
+    /// A pattern over labels such as `layer.3.attention`. `*` is any run.
+    pub at: String,
+    /// A rule that wins here wherever it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favor: Option<String>,
+    /// Rules and kernels never chosen here, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barred: Vec<String>,
+    /// A kernel whose way wins here wherever it is offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
+    /// Matrix-unit operand precision here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Compute>,
+}
+
+/// Each node's label: `head`, `layer.<k>[.<kind>]` or `tail`.
+pub fn labels(g: &Graph) -> Vec<String> {
+    let layers = layers(g);
+    let first = layers
+        .iter()
+        .map(|(_, i)| g.regions[*i].start.0 as usize)
+        .min()
+        .unwrap_or(0);
+    let mut out: Vec<String> = (0..g.nodes.len())
+        .map(|i| if i < first { "head" } else { "tail" }.into())
+        .collect();
+    let mut set = |r: &Region, label: String| {
+        for at in &mut out[r.start.0 as usize..r.end.0 as usize] {
+            at.clone_from(&label);
+        }
+    };
+    let kind = |r: &Region| format!("{:?}", r.kind).to_lowercase();
+    let inside = |r: &Region, o: &Region| o.start <= r.start && r.end <= o.end && r != o;
+    for (k, i) in &layers {
+        let layer = &g.regions[*i];
+        set(layer, format!("layer.{k}"));
+        for r in g.regions.iter().filter(|r| inside(r, layer)) {
+            set(r, format!("layer.{k}.{}", kind(r)));
+        }
+    }
+    // A trimmed picking layer keeps only its blocks.
+    for r in g.regions.iter().filter(|r| r.kind.block()) {
+        let held = layers.iter().any(|(_, i)| inside(r, &g.regions[*i]));
+        let before = layers.iter().filter(|(_, i)| g.regions[*i].end <= r.start);
+        let last = before
+            .max_by_key(|(_, i)| g.regions[*i].end)
+            .map(|(k, _)| k + 1);
+        if let Some(k) = last.filter(|_| !held) {
+            set(r, format!("layer.{k}.{}", kind(r)));
+        }
+    }
+    out
+}
+
 /// Wire dtypes for cross-rank sums, below model pins.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,11 +139,15 @@ pub struct Wires {
     /// Patterns over each sum's weight path. The last match wins.
     #[serde(default)]
     pub named: Vec<(String, DType)>,
+    /// Scopes over each sum's region label, above `named`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<(String, DType)>,
 }
 
 impl Wires {
     /// Pins the sums of `g` the model left unpinned.
     pub fn pin(&self, mut g: Graph) -> Graph {
+        let labels = (!self.spots.is_empty()).then(|| labels(&g));
         for at in 0..g.nodes.len() {
             let n = &g.nodes[at];
             if !sums_ranks(&n.op) || n.numerics.is_some_and(|m| m.wire.is_some()) {
@@ -88,7 +156,9 @@ impl Wires {
             let name = source(&g, n.args[0]).map(PathSeg::dotted);
             let named =
                 name.and_then(|name| self.named.iter().rev().find(|(p, _)| matches(p, &name)));
-            let wire = named.map(|(_, w)| *w).or(self.all);
+            let label = labels.as_ref().map(|l| l[at].as_str());
+            let spot = label.and_then(|l| self.spots.iter().rev().find(|(p, _)| in_scope(p, l)));
+            let wire = spot.or(named).map(|(_, w)| *w).or(self.all);
             if let (Some(wire), Some(num)) = (wire, &mut g.nodes[at].numerics) {
                 num.wire = Some(wire);
             }
@@ -156,6 +226,7 @@ impl Default for Recipe {
             favor: None,
             require_favored: false,
             barred: Vec::new(),
+            scoped: Vec::new(),
             launch: Launching::default(),
             kept: dense(),
             kept_rows: None,
@@ -216,15 +287,41 @@ enum Set {
     Operand(Compute),
 }
 
-/// One `[path][@spot][:property]=dtype` override.
+/// One `[scope][@spot][:property]=dtype` override.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "(String, String)", into = "(String, String)")]
 pub struct Dtype {
     spot: String,
     value: String,
-    /// A pattern over weight paths. Empty fits every spot.
+    /// A region scope or weight path pattern. Empty fits all.
     path: String,
     set: Set,
+}
+
+fn is_region_label(pat: &str) -> bool {
+    matches!(pat, "head" | "tail" | "layer") || pat.starts_with("layer.")
+}
+
+fn is_region_scope(pat: &str) -> bool {
+    pat == "*" || pat.starts_with("*.") || is_region_label(pat)
+}
+
+fn push_spot(pins: &mut Pins, at: &str, set: Set) {
+    let mut spot = Spot {
+        at: at.into(),
+        activations: None,
+        kept: None,
+        sites: BTreeMap::new(),
+    };
+    match set {
+        Set::Activations(form) => spot.activations = Some(form),
+        Set::Site(site, form) => {
+            spot.sites.insert(site, form);
+        }
+        Set::Kept(form) => spot.kept = Some(form),
+        _ => return,
+    }
+    pins.spots.push(spot);
 }
 
 fn store(value: &str) -> Result<&'static dyn Load, String> {
@@ -279,8 +376,17 @@ impl Dtype {
             },
             _ => return Err(format!("`{spot}` names no dtype a rule can set")),
         };
-        if !path.is_empty() && !matches!(set, Set::Wire(_)) {
-            return Err(format!("`{spot}`: only sum wires take a path"));
+        if !path.is_empty() {
+            match set {
+                Set::Outputs(_) => {
+                    return Err(format!("`{spot}`: output dtype cannot take a scope"));
+                }
+                Set::Wire(_) => {}
+                _ if !is_region_scope(path) => {
+                    return Err(format!("`{spot}`: invalid region scope `{path}`"));
+                }
+                _ => {}
+            }
         }
         Ok(Self {
             spot: spot.into(),
@@ -300,22 +406,55 @@ impl Dtype {
 
     /// Sets this rule's dtype in `recipe`.
     fn apply(&self, recipe: &mut Recipe) {
-        let pins = std::mem::take(&mut recipe.pins);
-        recipe.pins = match self.set {
-            Set::Activations(form) => pins.activations(form),
-            Set::Site(site, form) => pins.site(site, form),
-            Set::Kept(form) => pins.kept(form),
-            Set::Outputs(form) => pins.outputs(form),
-            Set::Wire(_) | Set::Operand(_) => pins,
-        };
+        if self.path.is_empty() {
+            let pins = std::mem::take(&mut recipe.pins);
+            let has_spots = !pins.spots.is_empty();
+            recipe.pins = match self.set {
+                Set::Activations(form) => pins.activations(form),
+                Set::Site(site, form) => pins.site(site, form),
+                Set::Kept(form) => pins.kept(form),
+                Set::Outputs(form) => pins.outputs(form),
+                Set::Wire(_) | Set::Operand(_) => pins,
+            };
+            if has_spots {
+                push_spot(&mut recipe.pins, "*", self.set.clone());
+            }
+            match self.set {
+                Set::Wire(wire) => {
+                    recipe.sums.all = Some(wire);
+                    recipe.sums.named.push(("*".into(), wire));
+                    if !recipe.sums.spots.is_empty() {
+                        recipe.sums.spots.push(("*".into(), wire));
+                    }
+                }
+                Set::Operand(compute) => {
+                    recipe.compute = compute;
+                    if recipe.scoped.iter().any(|s| s.compute.is_some()) {
+                        recipe.scoped.push(Scoped {
+                            at: "*".into(),
+                            compute: Some(compute),
+                            ..Default::default()
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match self.set {
-            Set::Wire(wire) if self.path.is_empty() => {
-                recipe.sums.all = Some(wire);
-                recipe.sums.named.push(("*".into(), wire));
+            Set::Activations(_) | Set::Site(_, _) | Set::Kept(_) => {
+                push_spot(&mut recipe.pins, &self.path, self.set.clone());
+            }
+            Set::Wire(wire) if is_region_label(&self.path) => {
+                recipe.sums.spots.push((self.path.clone(), wire));
             }
             Set::Wire(wire) => recipe.sums.named.push((self.path.clone(), wire)),
-            Set::Operand(compute) => recipe.compute = compute,
-            _ => {}
+            Set::Operand(compute) => recipe.scoped.push(Scoped {
+                at: self.path.clone(),
+                compute: Some(compute),
+                ..Default::default()
+            }),
+            Set::Outputs(_) => {}
         }
     }
 }
@@ -335,6 +474,7 @@ impl From<Dtype> for (String, String) {
 }
 
 /// One shape number a kernel reads, with its legal range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Knob {
     pub kernel: &'static str,
     pub name: &'static str,
@@ -345,6 +485,43 @@ pub struct Knob {
 gather! {
     #[gather]
     pub static KNOBS: scattered_collect::ScatteredSlice<Knob>;
+}
+
+static GUEST_KNOBS: OnceLock<Mutex<Vec<Knob>>> = OnceLock::new();
+
+/// Registers a runtime knob for validation and lookup.
+pub fn register_knob(knob: Knob) {
+    let mut guard = GUEST_KNOBS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("knobs");
+    let same = |k: &Knob| k.kernel == knob.kernel && k.name == knob.name;
+    if KNOBS.iter().any(same) {
+        return;
+    }
+    if let Some(slot) = guard
+        .iter_mut()
+        .find(|k| k.kernel == knob.kernel && k.name == knob.name)
+    {
+        *slot = knob;
+    } else {
+        guard.push(knob);
+    }
+}
+
+/// Finds a registered static or guest knob.
+pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
+    if let Some(k) = KNOBS.iter().find(|k| k.kernel == kernel && k.name == name) {
+        return Some(*k);
+    }
+    let guard = GUEST_KNOBS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("knobs");
+    guard
+        .iter()
+        .find(|k| k.kernel == kernel && k.name == name)
+        .copied()
 }
 
 /// Declares a knob that shape rules may set.
@@ -371,10 +548,24 @@ macro_rules! knob {
 pub struct Knobs(Vec<(String, u64)>);
 
 impl Knobs {
+    /// Splits `kernel:knob=value` without validating against known knobs.
+    pub fn split_flag(text: &str) -> Result<(&str, &str, u64), String> {
+        let Some((spot, raw)) = text.rsplit_once('=') else {
+            return Err(format!("`{text}` is not kernel:knob=value"));
+        };
+        let Some((kernel, name)) = spot.split_once(':') else {
+            return Err(format!("`{text}` is not kernel:knob=value"));
+        };
+        let value = raw
+            .parse::<u64>()
+            .map_err(|_| format!("`{text}` is not kernel:knob=value"))?;
+        Ok((kernel, name, value))
+    }
+
     /// Sets `spot`, a `kernel:knob`, to `value`.
     pub fn set(&mut self, spot: &str, value: u64) -> Result<(), String> {
-        let named = |k: &&Knob| spot.split_once(':') == Some((k.kernel, k.name));
-        match KNOBS.iter().find(named) {
+        let found = spot.split_once(':').and_then(|(k, n)| find_knob(k, n));
+        match found {
             Some(k) if (k.least..=k.most).contains(&value) => {
                 self.0.push((spot.into(), value));
                 Ok(())
@@ -397,6 +588,11 @@ impl Knobs {
     pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
         let named = |(spot, _): &&(String, u64)| spot.split_once(':') == Some((kernel, knob));
         self.0.iter().rev().find(named).map(|(_, v)| *v as usize)
+    }
+
+    /// Raw `(kernel:knob, value)` pairs in order.
+    pub fn entries(&self) -> &[(String, u64)] {
+        &self.0
     }
 
     /// These values, then `later`'s.

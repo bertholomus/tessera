@@ -1,140 +1,54 @@
 //! An engine as one rank of several.
 
+use crate::kept::Kept;
 use crate::lanes::{decode_patches, encode_patches};
-use crate::{Engine, Error, Head, Row};
-use tessera_engine_comm::{Reader, Transport, Writer};
-use tessera_graph::{DType, Graph, Parts, Whole, shard_mode};
+use crate::{Asks, Engine, Error, Head, Place, Row};
+use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
+use tessera_engine_hooks::open_rank;
+use tessera_graph::Graph;
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
-use tessera_lower::{Cluster, Device, Pins, Recipe, Settings, Wants, Wires, ZoneKind};
-use tessera_run::{Profile, Rank, Ranks, Run, Sum, sum_wire};
+use tessera_lower::{Device, Recipe, Settings, Wants};
+use tessera_run::{Profile, Ranks, Run};
 
-/// A rank's zones and each rank's share of split weights.
-pub struct Place {
-    pub cluster: Cluster,
-    pub parts: Parts,
-    pub(crate) rank: u32,
-    /// A persistent grid for the sums, if any.
-    pub(crate) grid: Option<Box<dyn Sum>>,
-    /// Split routed experts along inner width, not experts.
-    pub(crate) moe_tp: bool,
-    /// The wire dtype for sums the model leaves unpinned.
-    pub(crate) wire: Option<DType>,
+/// Profile state preserved while an engine is evicted.
+pub(crate) struct ParkedProfile {
+    pub(crate) carried: Option<(u64, Profile)>,
+    pub(crate) asks: Option<Asks>,
+    pub(crate) sink: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
 
-impl Place {
-    /// One zone per rank, in rank order.
-    pub fn new(cluster: Cluster, parts: Parts) -> Self {
-        let rank = 0;
-        Self {
-            cluster,
-            parts,
-            rank,
-            grid: None,
-            moe_tp: false,
-            wire: None,
-        }
-    }
-
-    /// Runs the sums through `grid`.
-    pub fn with_grid(mut self, grid: Option<Box<dyn Sum>>) -> Self {
-        self.grid = grid;
-        self
-    }
-
-    /// Sends unpinned sums' parts as `wire`. `None`: the transport's dtype.
-    pub fn with_wire(mut self, wire: Option<DType>) -> Self {
-        self.wire = wire;
-        self
-    }
-
-    /// Settles the wire dtype once the sums' transport is known.
-    pub(crate) fn settle(&mut self, grid: Option<&dyn Sum>) {
-        self.wire = Some(sum_wire(self.wire, grid));
-    }
-
-    /// Pins `g`'s sums: model pins, then `wires`, then setup.
-    pub(crate) fn resolve(&self, g: Graph, wires: &Wires) -> Graph {
-        let g = wires.pin(g);
-        match self.wire {
-            Some(wire) => g.wired(wire),
-            None => g,
-        }
-    }
-
-    /// Splits wide routed experts along inner width when `on`.
-    pub fn with_moe_tp(mut self, on: bool) -> Self {
-        self.moe_tp = on;
-        self
-    }
-
-    /// A zone per rank, all linked. No `parts`: even shares.
-    pub fn mesh(ranks: usize, parts: Vec<u32>, gpu: bool) -> Self {
-        let kind = match gpu {
-            true => ZoneKind::Gpu,
-            false => ZoneKind::Cpu,
-        };
-        let parts = match parts.is_empty() {
-            true => Parts::even(ranks),
-            false => Parts(parts),
-        };
-        Self::new(Cluster::mesh(ranks, kind), parts)
-    }
-
-    /// Logs unsharded weights on rank 0.
-    pub(crate) fn log_whole(&self, g: &Graph, tag: &str, whole: &[Whole]) {
-        if self.rank != 0 {
+impl ParkedProfile {
+    /// Emits any carried profile if never resumed.
+    pub(crate) fn flush(&mut self) {
+        let Some((launches, profile)) = self.carried.take() else {
             return;
+        };
+        match &mut self.sink {
+            Some(sink) => sink(Ranks {
+                launches,
+                profiles: vec![Some(profile)],
+            }),
+            None => eprintln!(
+                "profile of {launches} launches:\n{}",
+                profile.report(launches)
+            ),
         }
-        for w in whole {
-            let path = &g.weights[w.weight as usize].path;
-            eprintln!("tessera: {tag}{path:?} stays whole: {}", w.why);
-        }
-    }
-
-    pub(crate) fn split(&self, g: &Graph, (pins, wires): (&Pins, &Wires)) -> Result<Graph, Error> {
-        let sharded = shard_mode(g, &self.parts, &pins.shares(g), self.moe_tp)?;
-        self.log_whole(g, "", &sharded.whole);
-        Ok(self.resolve(sharded.graph, wires))
-    }
-
-    /// `device`, lowering this rank's copy of the plan.
-    pub(crate) fn device(&self, device: Device) -> Device {
-        let ranks = self.parts.ranks() as u32;
-        let device = device.zoned(self.cluster.clone());
-        let device = device.ranked((0..ranks).collect());
-        device.uneven(self.parts.0.clone()).as_rank(self.rank)
     }
 }
 
-/// Opens a ranked runner with an optional persistent sum grid.
-pub(crate) fn open_rank<T: Transport + 'static>(
-    plan: tessera_lower::Plan,
-    settings: &Settings,
-    sums: T,
-    grid: Option<Box<dyn Sum>>,
-) -> Result<Box<dyn Run>, Error> {
-    Ok(Box::new(Rank::open(plan, settings, sums)?.with_grid(grid)?))
-}
-
-/// Configures `runner` and loads its stored device model.
-pub(crate) fn stored_device(
-    runner: &mut dyn Run,
-    recipe: &Recipe,
-    settings: &Settings,
-    place: Option<&Place>,
-    profile: bool,
-) -> Result<Device, Error> {
-    runner.launching(recipe.launch);
-    if profile {
-        runner.profiling(settings.profile.is_some());
+fn merge_carried(
+    carried: Option<(u64, Profile)>,
+    now: Option<(u64, Profile)>,
+) -> Option<(u64, Profile)> {
+    match (carried, now) {
+        (Some((l0, mut p0)), Some((l1, p1))) => {
+            p0.merge(p1);
+            Some((l0 + l1, p0))
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    let mut device = Device::stored(runner.platform(), settings)
-        .map_err(tessera_lower::Error::from)?
-        .with(recipe);
-    if let Some(place) = place {
-        device = place.device(device);
-    }
-    Ok(device)
 }
 
 impl Engine {
@@ -196,6 +110,16 @@ impl Engine {
         if let Some((_, min)) = &mut self.split {
             *min = rows;
         }
+        if let Some((_, min)) = &mut self.split_owned {
+            *min = rows;
+        }
+    }
+
+    /// Sets the minimum row count for row ownership across ranks.
+    pub fn set_own_rows(&mut self, rows: usize) {
+        if let Some((_, min)) = &mut self.owned {
+            *min = rows;
+        }
     }
 
     /// Rank 0's launch bytes of one round. None without ranks.
@@ -248,8 +172,56 @@ impl Engine {
         };
         let profiles = std::iter::once(Some(own)).chain(others).collect();
         let ranks = Ranks { launches, profiles };
-        eprintln!("profile of {launches} launches:\n{ranks}");
+        match &mut self.profiled {
+            Some(sink) => sink(ranks.clone()),
+            None => eprintln!("profile of {launches} launches:\n{ranks}"),
+        }
         self.ranks = Some(ranks);
+    }
+
+    /// Profiles while `asks` hold, and hands each profile to `sink`.
+    pub fn profile_into(&mut self, asks: Asks, sink: Box<dyn FnMut(Ranks) + Send>) {
+        self.asks = Some(asks);
+        self.profiled = Some(sink);
+    }
+
+    /// Seconds per kernel and phase since the last take.
+    pub fn take_profile(&mut self) -> Option<Profile> {
+        self.runner.take_profile()
+    }
+
+    /// Gives one rank's profile to the sink, else prints it.
+    fn hand(&mut self, launches: u64, profile: Profile) {
+        match &mut self.profiled {
+            Some(sink) => sink(Ranks {
+                launches,
+                profiles: vec![Some(profile)],
+            }),
+            None => eprintln!(
+                "profile of {launches} launches:\n{}",
+                profile.report(launches)
+            ),
+        }
+    }
+
+    /// Hands on the profile once every so many launches.
+    pub(crate) fn report(&mut self) {
+        let Some([every, done]) = &mut self.profile else {
+            return;
+        };
+        *done += 1;
+        if *done < *every {
+            return;
+        }
+        let launches = std::mem::take(done);
+        let now = self.take_profile().map(|p| (launches, p));
+        let Some((launches, profile)) = merge_carried(self.carried.take(), now) else {
+            return;
+        };
+        match self.control {
+            Some(_) => self.held = Some((launches, profile)),
+            None => self.hand(launches, profile),
+        }
     }
 
     /// Starts or stops profiling. Stopping holds the profile.
@@ -258,23 +230,15 @@ impl Engine {
             return;
         }
         let launches = self.profile.take().map_or(0, |[_, done]| done);
-        if let Some(profile) = self.take_profile().filter(|_| !on) {
-            self.held = Some((launches, profile));
+        if !on {
+            let now = self.take_profile().map(|p| (launches, p));
+            self.held = merge_carried(self.carried.take(), now);
         }
         self.runner.profiling(on);
         self.profile = on.then_some([u64::MAX, 0]);
     }
 
-    /// Profiles while requests ask. Stopping prints the profile.
-    pub fn settle(&mut self) -> Result<(), Error> {
-        let Some(asks) = &self.asks else {
-            return Ok(());
-        };
-        let on = asks.wanted();
-        let lead = self.control.as_ref().is_none_or(|c| c.rank() == 0);
-        if !lead || on == self.profile.is_some() {
-            return Ok(());
-        }
+    fn switch_profile(&mut self, on: bool) -> Result<(), Error> {
         let tag = match on {
             true => PROFILE_ON,
             false => PROFILE_OFF,
@@ -283,10 +247,7 @@ impl Engine {
         self.profile_ranked(on);
         if self.control.is_none() {
             if let Some((launches, profile)) = self.held.take() {
-                eprintln!(
-                    "profile of {launches} launches:\n{}",
-                    profile.report(launches)
-                );
+                self.hand(launches, profile);
             }
             return Ok(());
         }
@@ -298,6 +259,70 @@ impl Engine {
             self.round(&tag)?;
         }
         Ok(())
+    }
+
+    /// Profiles while requests ask. Stopping prints the profile.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        let Some(asks) = &self.asks else {
+            return Ok(());
+        };
+        let on = asks.wanted();
+        let lead = self.control.as_ref().is_none_or(|c| c.rank() == 0);
+        if !lead {
+            return Ok(());
+        }
+        if !on && self.profile.is_none() {
+            if let Some((launches, profile)) = self.carried.take() {
+                self.hand(launches, profile);
+            }
+            return Ok(());
+        }
+        if on == self.profile.is_some() {
+            return Ok(());
+        }
+        self.switch_profile(on)
+    }
+
+    /// Saves or flushes active profile data before eviction.
+    pub(crate) fn park_profile(&mut self) -> Result<Option<ParkedProfile>, Error> {
+        self.settle()?;
+        let carried = if self.control.is_some() {
+            let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
+            if lead && self.profile.is_some() {
+                self.switch_profile(false)?;
+            }
+            self.carried.take()
+        } else {
+            let now = if let Some([_, done]) = self.profile.take() {
+                let taken = self.take_profile().map(|p| (done, p));
+                self.runner.profiling(false);
+                taken
+            } else {
+                None
+            };
+            merge_carried(self.carried.take(), now)
+        };
+        let asks = self.asks.clone();
+        let sink = self.profiled.take();
+        if carried.is_none() && asks.is_none() && sink.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ParkedProfile {
+            carried,
+            asks,
+            sink,
+        }))
+    }
+
+    /// Restores profile state preserved across eviction.
+    pub(crate) fn resume_profile(&mut self, parked: ParkedProfile) {
+        if self.asks.is_none() {
+            self.asks = parked.asks;
+        }
+        if self.profiled.is_none() {
+            self.profiled = parked.sink;
+        }
+        self.carried = merge_carried(self.carried.take(), parked.carried);
     }
 
     /// The last profiles rank 0 gathered, one per rank.
@@ -341,21 +366,6 @@ impl Engine {
         self.runner.plan().ranks as usize
     }
 
-    /// Grows paged slots for `rows`, syncing any `TIER_HOST` KV pages.
-    pub(crate) fn grow_kept(
-        &mut self,
-        kept: &mut crate::kept::Kept,
-        rows: &[Row],
-    ) -> Result<(), Error> {
-        let Some(lanes) = &mut self.lanes else {
-            return Ok(());
-        };
-        let runner = &mut self.runner;
-        kept.grow_rows_tiered(rows, lanes, &mut |promote, pairs| {
-            Ok(runner.move_kv_pages(promote, pairs)?)
-        })
-    }
-
     /// `(kv_vram_tokens, host_tokens, active_tokens)` when `TIER_HOST` is active.
     pub fn host_tier_info(&self) -> Option<(usize, usize, usize)> {
         let l = self.lanes.as_ref().filter(|l| l.tiered())?;
@@ -364,6 +374,36 @@ impl Engine {
             l.host_pages() * l.page,
             l.pages() * l.page,
         ))
+    }
+
+    /// Opens the host KV pool one box's ranks share.
+    fn open_host_pool(&mut self, pages: usize, page: usize) -> Result<bool, Error> {
+        let open = |runner: &mut Box<dyn Run>, by| match pages {
+            0 => Ok(HostPool::None),
+            _ => runner.open_host_kv(pages, page, by),
+        };
+        let Some(control) = self.control.as_mut().filter(|c| c.ranks() > 1) else {
+            return Ok(open(&mut self.runner, Backed::Own)? != HostPool::None);
+        };
+        // Every rank joins this round, with or without a pool.
+        let lead = control.rank() == 0;
+        let mut opened = match lead {
+            true => open(&mut self.runner, Backed::Lead)?,
+            false => HostPool::None,
+        };
+        let offer = match &opened {
+            HostPool::Shared(offer) => offer.as_bytes(),
+            _ => &[],
+        };
+        let parts = control.exchange(offer).map_err(tessera_run::Error::from)?;
+        if !lead {
+            let offer = parts.first().and_then(|p| std::str::from_utf8(p).ok());
+            let by = offer
+                .filter(|o| !o.is_empty())
+                .map_or(Backed::Own, Backed::Follow);
+            opened = open(&mut self.runner, by)?;
+        }
+        Ok(opened != HostPool::None)
     }
 
     /// Attaches a tiered KV store from `cfg`.
@@ -389,15 +429,16 @@ impl Engine {
                 .filter(|(_, i)| i.sparse && i.context > 1 && i.page_rows as usize == page)
                 .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
                 .sum();
-            let lanes = self.lanes.as_mut().expect("lanes");
             let max_host = if sparse_page_bytes > 0 {
                 (bytes / sparse_page_bytes as u64) as usize
             } else {
                 0
             };
-            let host_pages = lanes.index_pages().min(max_host);
-            if host_pages > 0 && self.runner.open_host_kv(host_pages, page)? {
-                lanes.enable_tier(host_pages);
+            let index_pages = self.lanes.as_ref().expect("lanes").index_pages();
+            let host_pages = index_pages.min(max_host);
+            if self.open_host_pool(host_pages, page)? {
+                let lanes = self.lanes.as_mut().expect("lanes");
+                lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
                 self.disk = None;
                 return Ok(());
             }
@@ -444,7 +485,7 @@ impl Engine {
     /// Restores extra prefix pages from the KV store past `skip`.
     pub(crate) fn restore_kv(
         &mut self,
-        kept: Option<&mut crate::kept::Kept>,
+        kept: Option<&mut Kept>,
         slot: u32,
         tokens: &[u32],
         skip: usize,
@@ -473,13 +514,7 @@ impl Engine {
     }
 
     /// Spills full pages of `slot` to the KV store.
-    pub(crate) fn spill_kv(
-        &mut self,
-        kept: Option<&crate::kept::Kept>,
-        slot: u32,
-        history: &[u32],
-        lead: bool,
-    ) {
+    pub(crate) fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) {
         if history.is_empty() {
             return;
         }
@@ -574,19 +609,129 @@ pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Gr
         .map(|g| (g, min))
 }
 
-/// Picks the split graph when `filled` meets the overlap threshold.
+/// Builds the row-owned graph and its minimum row threshold.
+pub(crate) fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
+    let has_sum = graph.nodes.iter().any(|n| {
+        matches!(
+            &n.op,
+            tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::AllReduce)
+        )
+    });
+    if !has_sum {
+        return None;
+    }
+    let out = if attn {
+        tessera_graph::own_rows_attn(graph)
+    } else {
+        tessera_graph::own_rows(graph)
+    };
+    out.ok().map(|g| (g, min))
+}
+
+/// Optional transformed graph paired with its minimum row count.
+pub(crate) type Variant = Option<(Graph, usize)>;
+
+/// Graph variants selected per launch: base, owned, split, split-owned.
+pub(crate) type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
+
+fn even_rows(device: &Device, rows: usize) -> bool {
+    let parts = device.division();
+    let ranks = parts.ranks();
+    let each = parts.rows(rows, 0).1;
+    ranks > 1 && each > 0 && (1..ranks).all(|r| parts.rows(rows, r).1 == each)
+}
+
+/// Picks split-owned, split, owned, or base graph for `filled` rows.
 pub(crate) fn pick_graph<'a>(
-    base: &'a Graph,
-    split: &'a Option<(Graph, usize)>,
-    allow: bool,
+    (base, owned, split, split_owned): Variants<'a>,
+    device: &Device,
+    allow_split: bool,
     filled: usize,
     sizes: &mut Vec<(tessera_graph::DimName, u64)>,
 ) -> &'a Graph {
-    match split {
-        Some((g, min)) if allow && *min > 0 && filled >= *min && filled.is_multiple_of(2) => {
-            sizes.push((tessera_graph::HALF_ROWS, (filled / 2) as u64));
-            g
+    if let Some((g, min)) = split
+        && allow_split
+        && *min > 0
+        && filled >= *min
+        && filled.is_multiple_of(2)
+    {
+        let half = filled / 2;
+        sizes.push((tessera_graph::HALF_ROWS, half as u64));
+        if let Some((sg, _)) = split_owned
+            && owned.as_ref().is_some_and(|(_, om)| *om > 0 && half >= *om)
+            && even_rows(device, half)
+        {
+            return sg;
         }
-        _ => base,
+        return g;
     }
+    if let Some((g, min)) = owned
+        && *min > 0
+        && filled >= *min
+        && even_rows(device, filled)
+    {
+        return g;
+    }
+    base
+}
+
+/// Whether every wanted output of `entry` is indexed by `Picks`.
+pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
+    let e = &graph.entries[entry];
+    let has_picks = e
+        .inputs
+        .iter()
+        .any(|p| p.role == tessera_graph::Role::Picks);
+    let picks_dim = tessera_graph::DimExpr::Dim(tessera_graph::DimName::Picks);
+    e.outputs.iter().enumerate().all(|(i, o)| {
+        wants.0 >> i & 1 == 0
+            || (has_picks && graph.node(o.node).ty.shape.0.first() == Some(&picks_dim))
+    })
+}
+
+/// Block-zigzag permutation `(perm, inv)` balancing causal lengths across ranks.
+pub(crate) fn zigzag_order(
+    filled: usize,
+    chunks: usize,
+    ranks: usize,
+    page: usize,
+) -> Option<(Vec<usize>, Vec<u32>)> {
+    if ranks <= 1 || chunks == 0 || !filled.is_multiple_of(chunks) {
+        return None;
+    }
+    let len = filled / chunks;
+    if !len.is_multiple_of(ranks) {
+        return None;
+    }
+    let per = len / ranks;
+    if per < 2 || !per.is_multiple_of(2) {
+        return None;
+    }
+    let half_per = per / 2;
+    let mut block = 1usize;
+    while block * 2 <= page && half_per.is_multiple_of(block * 2) {
+        block *= 2;
+    }
+    let pairs = half_per / block;
+    let stride = 2 * ranks * block;
+    let mut perm = vec![0usize; filled];
+    let mut inv = vec![0u32; filled];
+    for c in 0..chunks {
+        let base = c * len;
+        for p in 0..pairs {
+            let cycle = base + p * stride;
+            for r in 0..ranks {
+                let dst = base + r * per + 2 * p * block;
+                let fwd = cycle + r * block;
+                let rev = cycle + (2 * ranks - 1 - r) * block;
+                for k in 0..block {
+                    perm[dst + k] = fwd + k;
+                    inv[fwd + k] = (dst + k) as u32;
+                    perm[dst + block + k] = rev + k;
+                    inv[rev + k] = (dst + block + k) as u32;
+                }
+            }
+        }
+    }
+    Some((perm, inv))
 }

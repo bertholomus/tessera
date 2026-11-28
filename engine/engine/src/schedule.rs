@@ -3,8 +3,11 @@
 use crate::guide::{Edit, settle};
 use crate::kept::{Kept, Totals};
 use crate::lanes::Lanes;
+use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
-use crate::{Allowed, Engine, Error, Event, Reason, Request, Row, ends, launch_of};
+use crate::{
+    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, ends, launch_of,
+};
 use std::collections::VecDeque;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
@@ -15,9 +18,6 @@ crate::metric!(WAITING in REQUESTS = Gauge "tessera:requests_waiting", "Answers 
 crate::metric!(RUNNING in REQUESTS = Gauge "tessera:requests_running", "Answers that hold a slot.");
 crate::metric!(PROMPT in REQUESTS = Counter "tessera:prompt_tokens_total", "Prompt tokens of admitted answers.");
 crate::metric!(MADE in REQUESTS = Counter "tessera:generation_tokens_total", "Tokens the answers made.");
-
-/// Takes each event. `false` ends the answer early.
-pub type Sink = Box<dyn FnMut(Event) -> bool + Send>;
 
 /// An answer in flight, in its slot.
 pub struct Seq {
@@ -127,6 +127,11 @@ impl Picked {
 /// Which rows the next step feeds, within a row budget.
 pub trait Policy {
     fn pick(&mut self, seqs: &[Seq], budget: usize) -> Vec<Row>;
+
+    /// The answer to pause when the shared pool fills.
+    fn victim(&mut self, seqs: &[Seq]) -> Option<usize> {
+        seqs.len().checked_sub(1)
+    }
 }
 
 /// Decodes first, then prompts contiguously within the budget.
@@ -186,6 +191,15 @@ impl Engine {
 pub struct Parked {
     waiting: VecDeque<(Request, Sink)>,
     paused: VecDeque<Seq>,
+    profile: Option<ParkedProfile>,
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if let Some(mut profile) = self.profile.take() {
+            profile.flush();
+        }
+    }
 }
 
 /// Many answers over one engine, a step at a time.
@@ -210,37 +224,11 @@ pub struct Batch<'a> {
 impl Engine {
     /// Rows one prefill step feeds: `asked`, else the default.
     pub fn chunk(&self, asked: Option<usize>) -> usize {
-        let mut rows = asked.unwrap_or(tessera_device::FAST_MAX_ROWS);
+        let mut rows = asked.unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
         if self.ring_chunk > 0 {
             rows = rows.min(self.ring_chunk);
         }
         rows.min(self.context).max(1)
-    }
-
-    fn sample_rows(&self, rows: usize, prefill: bool) -> (Vec<Row>, Vec<u32>) {
-        let rows = if prefill {
-            rows.clamp(1, self.context)
-        } else {
-            rows.max(1)
-        };
-        let max_pos = self.context.saturating_sub(1);
-        let sample = (0..rows)
-            .map(|i| Row {
-                slot: if prefill { 0 } else { (i % self.slots) as u32 },
-                token: 0,
-                position: if prefill {
-                    i
-                } else {
-                    (i / self.slots).min(max_pos)
-                } as u32,
-            })
-            .collect();
-        let picks = if prefill {
-            vec![rows as u32 - 1]
-        } else {
-            (0..rows as u32).collect()
-        };
-        (sample, picks)
     }
 
     fn wants_full(&self) -> Wants {
@@ -252,33 +240,36 @@ impl Engine {
 
     /// Fast-path diagnostic report for a `rows`-row decode launch.
     pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> {
-        let (sample, picks) = self.sample_rows(rows, false);
-        self.explained(&sample, &picks)
+        self.explained(Launch::Decode(rows))
     }
 
     /// The report for one prompt's prefill step of `rows`.
     pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> {
-        let (sample, picks) = self.sample_rows(rows, true);
-        let mut report = self.explained(&sample, &picks)?;
-        report.label = format!("prefill {}", report.label);
-        Ok(report)
+        self.explained(Launch::Prefill(rows))
     }
 
-    fn explained(&mut self, sample: &[Row], picks: &[u32]) -> Result<Report, Error> {
-        let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
-        let wants = self.wants_full();
-        let upto = &[Context, Segments];
-        let graph = crate::ranks::pick_graph(&self.graph, &self.split, true, filled, &mut sizes);
-        let mut report = self
-            .plans
-            .explain(graph, self.full, wants, &sizes, upto, &self.device)?;
-        report.label = format!("rows={filled}");
-        Ok(report)
+    fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
+        let view = crate::probe::Lowering {
+            graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
+            full: self.full,
+            taps: self.taps.is_some(),
+            slots: self.slots,
+            context: self.context,
+            device: &self.device,
+        };
+        Ok(view.explain(&mut self.plans, launch)?.report)
     }
 
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
-        let (sample, picks) = self.sample_rows(rows, prefill);
+        let at = if prefill { rows } else { 1 };
+        self.warm_at(rows, prefill, at)
+    }
+
+    /// Lowers and compiles plans for `rows` rows at `context`.
+    pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        let (sample, picks) =
+            crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
         self.replan_for(&sample, &picks, wants)?;
         if prefill
@@ -293,7 +284,13 @@ impl Engine {
     fn replan_for(&mut self, sample: &[Row], picks: &[u32], wants: Wants) -> Result<(), Error> {
         let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
         let upto = &[Context, Segments];
-        let graph = crate::ranks::pick_graph(&self.graph, &self.split, true, filled, &mut sizes);
+        let graph = crate::ranks::pick_graph(
+            (&self.graph, &self.owned, &self.split, &self.split_owned),
+            &self.device,
+            true,
+            filled,
+            &mut sizes,
+        );
         let (plan, _) = self
             .plans
             .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
@@ -305,7 +302,8 @@ impl Engine {
 impl<'a> Batch<'a> {
     pub fn new(engine: &'a mut Engine, policy: Box<dyn Policy>) -> Self {
         let free = (0..engine.slots as u32).rev().collect();
-        let shared = engine.lanes.as_ref().is_some_and(Lanes::shared);
+        let shared = engine.lanes.as_ref().is_some_and(Lanes::shared)
+            || engine.min_pool_pages() < engine.max_pool_pages();
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
@@ -329,22 +327,27 @@ impl<'a> Batch<'a> {
     }
 
     /// As `new`, with the answers another batch parked.
-    pub fn resumed(engine: &'a mut Engine, policy: Box<dyn Policy>, parked: Parked) -> Self {
+    pub fn resumed(engine: &'a mut Engine, policy: Box<dyn Policy>, mut parked: Parked) -> Self {
+        if let Some(profile) = parked.profile.take() {
+            engine.resume_profile(profile);
+        }
         let mut batch = Self::new(engine, policy);
-        batch.waiting = parked.waiting;
-        batch.paused = parked.paused;
+        batch.waiting = std::mem::take(&mut parked.waiting);
+        batch.paused = std::mem::take(&mut parked.paused);
         batch
     }
 
     /// Pauses every answer. Gives them up with the queue.
-    pub fn park(mut self) -> Parked {
+    pub fn park(mut self) -> Result<Parked, Error> {
+        let profile = self.engine.park_profile()?;
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
         }
-        Parked {
+        Ok(Parked {
             waiting: self.waiting,
             paused: self.paused,
-        }
+            profile,
+        })
     }
 
     /// Whether waiting answers may start.
@@ -398,8 +401,55 @@ impl<'a> Batch<'a> {
         !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
     }
 
+    fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
+        let Some(kept) = &self.kept else {
+            return Ok(false);
+        };
+        let cur = kept.pool_pages();
+        let max = self.engine.max_pool_pages();
+        if cur >= max || min_pages <= cur {
+            return Ok(false);
+        }
+        let target = (cur * 2).max(min_pages).min(max);
+        let got = self.engine.resize_kv_pool(target)?;
+        if let Some(kept) = &mut self.kept {
+            kept.expand(got);
+        }
+        Ok(got > cur)
+    }
+
+    fn maybe_shrink_kv_pool(&mut self) {
+        if !self.active.is_empty()
+            || !self.paused.is_empty()
+            || !self.reading.is_empty()
+            || !self.waiting.is_empty()
+        {
+            return;
+        }
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let min = self.engine.min_pool_pages();
+        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+            return;
+        }
+        if self.engine.resize_kv_pool(min).is_ok()
+            && let Some(kept) = &mut self.kept
+        {
+            kept.shrink(min);
+        }
+    }
+
     /// Slot, kept rows, and limit for next answer.
     fn place(&mut self) -> Option<(u32, usize, usize)> {
+        let front_len = self.waiting.front()?.0.tokens.len();
+        if let Some(need) = self
+            .kept
+            .as_ref()
+            .and_then(|k| k.grow_needed_for_admit(front_len))
+        {
+            let _ = self.grow_kv_pool(need);
+        }
         let request = &self.waiting.front()?.0;
         // A read feeds its first read row at least.
         let fed = request.reads.first().map(|r| r.row as usize);
@@ -425,6 +475,13 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
+            if let Some(need) = self
+                .kept
+                .as_ref()
+                .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+            {
+                let _ = self.grow_kv_pool(need);
+            }
             let limit = match self.engine.stateful() {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
@@ -536,10 +593,29 @@ impl<'a> Batch<'a> {
 
     /// Gives each fed slot the pages its rows need.
     fn page(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let Some(kept) = &mut self.kept else {
-            return Ok(());
-        };
-        self.engine.grow_kept(kept, rows)
+        loop {
+            let res = {
+                let Some(kept) = &mut self.kept else {
+                    return Ok(());
+                };
+                self.engine.grow_kept(kept, rows)
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
+                    let cur = self.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let max = self.engine.max_pool_pages();
+                    if cur >= max {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                    let target = (cur * 2).max(cur + extra).min(max);
+                    if !self.grow_kv_pool(target)? {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn finish(&mut self, i: usize) {
@@ -547,12 +623,16 @@ impl<'a> Batch<'a> {
         self.retire(seq);
     }
 
-    /// Pauses the newest active answer to free shared pages.
+    /// Pauses the policy's victim to free shared pages.
     fn preempt(&mut self) -> bool {
         if self.active.len() <= 1 {
             return false;
         }
-        let seq = self.active.pop().expect("an active answer");
+        let victim = self.policy.victim(&self.active);
+        let Some(at) = victim.filter(|at| *at < self.active.len()) else {
+            return false;
+        };
+        let seq = self.active.remove(at);
         self.pause(seq);
         true
     }
@@ -578,9 +658,17 @@ impl<'a> Batch<'a> {
         self.engine
             .spill_kv(self.kept.as_ref(), seq.slot, &seq.history, true);
         match &mut self.kept {
-            Some(kept) => kept.finish(seq.slot, seq.history),
+            Some(kept) => {
+                let history = if self.engine.stateful() {
+                    Vec::new()
+                } else {
+                    seq.history
+                };
+                kept.finish(seq.slot, history);
+            }
             None => self.free.push(seq.slot),
         }
+        self.maybe_shrink_kv_pool();
     }
 
     /// One step of the policy's rows. False when nothing ran.

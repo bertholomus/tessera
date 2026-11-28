@@ -8,7 +8,7 @@ mod tokens;
 
 use crate::http::{Body, Request};
 use crate::{Model, Slot, route};
-use chat::MockChat;
+pub(crate) use chat::MockChat;
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 use image::MockImage;
@@ -52,7 +52,6 @@ pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
     let request = Request {
         method: if body.is_some() { "POST" } else { "GET" }.into(),
         path: path.into(),
-        query: String::new(),
         headers: Vec::new(),
         body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
     };

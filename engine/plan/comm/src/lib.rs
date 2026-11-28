@@ -5,7 +5,9 @@ mod fabric;
 mod ibv;
 mod link;
 mod memory;
+mod pace;
 mod pin;
+mod shared;
 mod shm;
 #[cfg(test)]
 mod socket_link;
@@ -19,6 +21,7 @@ pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;
 pub use pin::{Pinned, Pinning};
+pub use shared::{Backed, HostPool, SharedPool};
 pub use shm::{Shm, ShmLink};
 pub use sockets::Sockets;
 pub use verbs::Verbs;
@@ -61,6 +64,15 @@ pub fn summed<'a>(parts: impl Iterator<Item = &'a [f32]>, wire: impl Fn(f32) -> 
     sum.expect("a rank")
 }
 
+/// The slice `range` of parts summed in rank order.
+pub fn summed_slice<'a>(
+    parts: impl Iterator<Item = &'a [f32]>,
+    range: std::ops::Range<usize>,
+    wire: impl Fn(f32) -> f32,
+) -> Vec<f32> {
+    summed(parts.map(|p| &p[range.clone()]), wire)
+}
+
 /// The parts' `rows` rows, joined in rank order.
 pub fn gathered<P: AsRef<[u8]>>(parts: &[P], rows: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.as_ref().len()).sum());
@@ -70,6 +82,15 @@ pub fn gathered<P: AsRef<[u8]>>(parts: &[P], rows: usize) -> Vec<u8> {
             let width = p.len() / rows;
             out.extend_from_slice(&p[r * width..(r + 1) * width]);
         }
+    }
+    out
+}
+
+/// Joins each rank's contiguous rows in rank order.
+pub fn gathered_rows<P: AsRef<[u8]>>(parts: &[P]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.as_ref().len()).sum());
+    for p in parts {
+        out.extend_from_slice(p.as_ref());
     }
     out
 }
@@ -92,3 +113,7 @@ mod comm_test;
 mod fabric_test;
 #[cfg(test)]
 mod ibv_test;
+#[cfg(test)]
+mod pace_test;
+#[cfg(test)]
+mod shared_test;

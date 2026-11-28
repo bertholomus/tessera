@@ -3,10 +3,11 @@
 // Linking the crates registers their rules.
 use tessera_rules as _;
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Instant;
+use tessera_engine_hooks::{Head, context_bucket, row_bucket, stored_device};
+use tessera_engine_hooks::{guide, kept, lanes, sample};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
@@ -17,22 +18,18 @@ use tessera_run::{Run, open};
 mod batch_dual;
 mod batch_spec;
 mod dual;
-mod guide;
-mod kept;
-#[cfg(test)]
-mod kept_test;
-mod lanes;
 mod model;
 mod mtp_draft;
 mod ple;
+mod probe;
 mod ranks;
-mod sample;
 #[cfg(test)]
-mod sample_test;
+mod ranks_test;
 mod schedule;
 mod spec_len;
 mod spec_loop;
 mod speculate;
+mod target;
 
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;
@@ -41,18 +38,19 @@ pub use guide::{
     Allowed, DEPTH, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Runs, Scoped,
     Stacked, Tally, Term,
 };
-pub use kept::Totals;
 pub use model::Model;
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
 pub use ple::{PleConfig, PleStore};
-pub use ranks::Place;
-pub use sample::{Sampling, Target, Weights, accept};
-pub use schedule::{Batch, Fair, Parked, Policy, Seq, Sink};
+pub use probe::Launch;
+pub use sample::Sampling;
+pub use schedule::{Batch, Fair, Parked};
 pub use spec_len::{CostModel, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
+pub(crate) use tessera_engine_hooks::Hooks;
+pub use tessera_engine_hooks::{Error, Event, Place, Read, Reason, Request, Row, Sink};
 
 // The front end reaches the engine crates only through these.
-pub use tessera_device::{arx, p2p, sums, whole};
+pub use tessera_device_grid::{arx, p2p, sums, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
@@ -84,103 +82,10 @@ pub use tessera_mem::{block, trellis};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
-pub use tessera_run::{Grid, gpu, pinning, select, sizer};
+pub use tessera_run::{Grid, Ranks, check, gpu, pinning, select, sizer};
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
-
-/// Tokens to continue, and when to stop.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Request {
-    pub tokens: Vec<u32>,
-    pub max_tokens: usize,
-    /// Minimum tokens before stop ids end the answer.
-    #[serde(default)]
-    pub min_tokens: usize,
-    /// Ids that end the answer, excluded from its text.
-    pub stop: Vec<u32>,
-    /// Rules on each token. Masks need a mask port.
-    #[serde(skip)]
-    pub guide: Option<Box<dyn Guide>>,
-    /// Prompt rows to score. Any reads replace decoding.
-    #[serde(default)]
-    pub reads: Vec<Read>,
-    /// Sampling parameters. Default is greedy argmax.
-    #[serde(default)]
-    pub sampling: Sampling,
-}
-
-/// The logits after prompt row `row`, over `ids`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Read {
-    pub row: u32,
-    pub ids: Vec<u32>,
-}
-
-/// Why an answer ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Reason {
-    Stop,
-    Length,
-    /// The context filled before a stop.
-    Context,
-    /// The guide failed. Other answers go on.
-    Guide,
-}
-
-/// One decoded token, or the end.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Event {
-    /// Prompt rows that kept rows cover. Sent before any token.
-    Kept(usize),
-    Token(u32),
-    /// Each read's logits, in the request's order.
-    Scores(Vec<Vec<f32>>),
-    Done(Reason),
-}
-
-/// A failure while planning, loading or running.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Lower(#[from] tessera_lower::Error),
-    #[error(transparent)]
-    Run(#[from] tessera_run::Error),
-    #[error("interpreter: {0}")]
-    Interp(#[from] tessera_interp::Error),
-    #[error("the rows do not fit the engine")]
-    Rows,
-    #[error("a row's slot or position is out of range")]
-    RowPlace,
-    #[error("an input has no axis for a bounded dimension")]
-    InputAxis,
-    #[error(transparent)]
-    Graph(#[from] tessera_graph::VerifyError),
-    #[error("the masks do not fit the graph's mask port")]
-    Mask,
-    #[error("kept rows: {0}")]
-    Kept(#[from] tessera_kv::Error),
-    #[error("kv store: {0}")]
-    Store(std::io::Error),
-    #[error("a slot's next row is in another run's page")]
-    SharedPage,
-    #[error("the graph has no entry that scores these ids")]
-    Scores,
-    #[error("a bucketed dimension sits inside a larger axis")]
-    BucketAxis,
-    #[error("the graph has no tap output")]
-    Taps,
-    #[error("entry {entry} has an input the engine does not fill: {role:?}")]
-    Port { entry: usize, role: Role },
-    #[error("the graph has no step entry without candidates")]
-    Full,
-    #[error("ple store: {0}")]
-    Ple(#[from] std::io::Error),
-    #[error("drafts rewind slot state that the graph cannot restore")]
-    Stateful,
-    #[error("guides need a single-rank speculative loop")]
-    Guided,
-}
 
 /// Row width of `entry`'s `role` output, if any.
 fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
@@ -229,7 +134,10 @@ fn steps(g: &Graph) -> Result<(Option<usize>, Option<usize>), Error> {
 /// Rows in, picked rows' likeliest ids out, on one runner.
 pub struct Engine {
     graph: Graph,
+    pub(crate) owned: Option<(Graph, usize)>,
     pub(crate) split: Option<(Graph, usize)>,
+    pub(crate) split_owned: Option<(Graph, usize)>,
+    used_attn: bool,
     runner: Box<dyn Run>,
     device: Device,
     plans: Cache,
@@ -238,6 +146,10 @@ pub struct Engine {
     slots: usize,
     /// The page table, when kept rows are paged.
     lanes: Option<lanes::Lanes>,
+    /// Minimum physical pages for dynamic paged KV resize.
+    min_pool_pages: usize,
+    /// Maximum physical pages for dynamic paged KV resize.
+    max_pool_pages: usize,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
     /// The most edits per pick, if the graph takes edits.
@@ -258,6 +170,7 @@ pub struct Engine {
     asks: Option<Asks>,
     /// A ranked profile until the next control round carries it.
     held: Option<(u64, tessera_run::Profile)>,
+    carried: Option<(u64, tessera_run::Profile)>,
     /// The last profiles rank 0 gathered from all ranks.
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
@@ -269,16 +182,8 @@ pub struct Engine {
     ring_chunk: usize,
     /// Rows a pending verify can promote, if any.
     verified: Option<usize>,
-}
-
-/// Inputs a launch feeds before its picks.
-pub(crate) enum Head {
-    /// The full entry. Per-pick mask words, or None for all.
-    Full(Option<Vec<u32>>),
-    /// The sparse entry, with `k` candidate ids per pick.
-    Sparse(Vec<u32>, usize),
-    /// Full entry: masks, and `k` edits per pick.
-    Edited(Vec<u32>, Vec<u32>, usize),
+    /// Takes each finished profile in place of printing it.
+    profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
@@ -297,24 +202,11 @@ fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
     debug_assert_eq!(out.len(), at + 3 * k);
 }
 
-/// A token at a position, in a slot's sequence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Row {
-    pub slot: u32,
-    pub token: u32,
-    pub position: u32,
-}
-
 /// Each slot's last row in `rows`, in order.
 pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
     let at = rows.iter().enumerate().filter(|&p| last(p));
     at.map(|(i, _)| i as u32).collect()
-}
-
-/// Rounds a causal context length up to a power-of-two bucket.
-pub(crate) fn context_bucket(needed: usize, cap: usize) -> u64 {
-    needed.max(256).next_power_of_two().min(cap) as u64
 }
 
 /// Pads each non-empty candidate list to power-of-two width `k`.
@@ -333,17 +225,58 @@ fn pad_candidates(lists: &[Vec<u32>]) -> (Vec<u32>, usize) {
     (flat, k)
 }
 
-/// Rounds a launch row count up to compact buckets.
-pub(crate) fn row_bucket(n: usize) -> usize {
-    if n <= 24 {
-        n.max(1)
-    } else if n <= 64 {
-        n.div_ceil(8) * 8
-    } else if n <= tessera_device::FAST_MAX_ROWS {
-        n.div_ceil(64) * 64
-    } else {
-        n.next_power_of_two()
+/// Builds owned graph and stages whole attention weights.
+fn stage_owned(
+    base: &Graph,
+    full: usize,
+    (slots, context, min): (usize, usize, usize),
+    device: &Device,
+    runner: &mut dyn Run,
+) -> Result<(ranks::Variant, bool), Error> {
+    let Some((g, min)) = ranks::build_owned(base, min, true) else {
+        return Ok((None, false));
+    };
+    let extra: Vec<u32> = g
+        .weights
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| w.ty.placement != base.weights[*i].ty.placement)
+        .map(|(i, _)| i as u32)
+        .collect();
+    if extra.is_empty() {
+        return Ok((Some((g, min)), false));
     }
+    let ranks = device.division().ranks();
+    let probe = vec![
+        Row {
+            slot: 0,
+            token: 0,
+            position: 0,
+        };
+        ranks
+    ];
+    let (sizes, _) = launch_of(&probe, &[0], slots, context);
+    let mut tmp = Cache::default();
+    let Ok(plan) = tmp.lower(&g, full, &sizes, device) else {
+        return Ok((ranks::build_owned(base, min, false), false));
+    };
+    let extra_bytes: u64 = plan
+        .weights
+        .iter()
+        .filter(|l| extra.contains(&l.weight))
+        .map(|l| l.slot.bytes() as u64)
+        .sum();
+    // A paged runner's expert cache fills the budget.
+    let base_bytes = runner.base().planned();
+    let fits = runner
+        .base()
+        .budget()
+        .is_none_or(|b| base_bytes.saturating_add(extra_bytes) <= b);
+    if !fits {
+        return Ok((ranks::build_owned(base, min, false), false));
+    }
+    runner.stage_weights(&plan)?;
+    Ok((Some((g, min)), true))
 }
 
 /// Sizes and padded counts for `rows` returning `picks`.
@@ -371,6 +304,29 @@ pub(crate) fn launch_of(
     (sizes, [filled, wanted])
 }
 
+/// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
+fn flatten_override(
+    backend: tessera_device::Backend,
+    name: &str,
+    text: &str,
+    load: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let opts = tessera_device::Options::plain(backend);
+    tessera_device::flatten(name, text, load, &opts)
+        .map(|flat| flat.text)
+        .map_err(|e| e.to_string())
+}
+
+/// Registers the `<tessera/...>` flattener for kernel override files.
+pub fn flatten_overrides() {
+    tessera_run::set_flattener(flatten_override);
+}
+
+mod kv_pool;
+#[cfg(test)]
+mod schedule_test;
+pub(crate) use kv_pool::dynamic_kv_bounds;
+
 impl Engine {
     /// Opens a runner for `graph` with room for `context` rows.
     pub fn open(
@@ -393,6 +349,7 @@ impl Engine {
         run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
     ) -> Result<Self, Error> {
         tessera_run::configure(settings);
+        flatten_overrides();
         tessera_wasm::configure(settings.dump_sites.clone());
         let (full, sparse) = steps(&graph)?;
         let Some(full) = full else {
@@ -413,6 +370,12 @@ impl Engine {
         let slots = most(Seqs).map_or(1, |d| d.size.max() as usize);
         // Kept rows end at the graph's context.
         let context = most(Context).map_or(context, |d| context.min(d.size.max() as usize));
+        let (alloc_rows, min_pool_pages, max_pool_pages) =
+            dynamic_kv_bounds(recipe, slots, context, &device);
+        let device = match alloc_rows {
+            Some(rows) => device.with_kept_alloc(Some(rows)),
+            None => device,
+        };
         let first = [Row {
             slot: 0,
             token: 0,
@@ -432,7 +395,8 @@ impl Engine {
             }
         });
         let mut runner = run(plan)?;
-        let device = ranks::stored_device(runner.as_mut(), recipe, settings, place, true)?;
+        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
+            .with_kept_alloc(alloc_rows);
         let words = graph.dims.iter().find(|d| d.name == VocabWords);
         let words = words.map(|d| d.size.max() as usize);
         let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
@@ -441,16 +405,36 @@ impl Engine {
         let vocab = width(&graph, full, Role::Logits);
         let ring_chunk = schedule::ring_chunk(&graph);
         let stateful = graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk > 0;
+        let (owned, used_attn) = match place {
+            Some(_) if settings.own_rows > 0 => stage_owned(
+                &graph,
+                full,
+                (slots, context, settings.own_rows),
+                &device,
+                runner.as_mut(),
+            )?,
+            Some(_) => (ranks::build_owned(&graph, settings.own_rows, false), false),
+            None => (None, false),
+        };
         let split = place.and_then(|_| ranks::build_split(&graph, full, settings.split_rows));
+        let split_owned = split
+            .as_ref()
+            .zip(owned.as_ref())
+            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn));
         Ok(Self {
             graph,
+            owned,
             split,
+            split_owned,
+            used_attn,
             runner,
             device,
             plans,
             context,
             slots,
             lanes,
+            min_pool_pages,
+            max_pool_pages,
             words,
             edit_cap,
             full,
@@ -461,12 +445,14 @@ impl Engine {
             profile: settings.profile.map(|every| [every, 0]),
             asks: settings.asks.clone(),
             held: None,
+            carried: None,
             ranks: None,
             ple: None,
             disk: None,
             stateful,
             ring_chunk,
             verified: None,
+            profiled: None,
         })
     }
 
@@ -496,12 +482,10 @@ impl Engine {
 
     /// This rank's `(axis, first, count)` slice of `at`, if split.
     pub fn share(&self, at: u32) -> Option<(u32, usize, usize)> {
+        if self.runner.base().has_extra_weight(at) {
+            return None;
+        }
         self.runner.plan().share(at)
-    }
-
-    /// This rank's first-axis rows of weight `at`, if split.
-    pub fn rows(&self, at: u32) -> Option<(usize, usize)> {
-        self.runner.plan().rows(at)
     }
 
     /// Uploads weight `at` of the graph.
@@ -521,14 +505,6 @@ impl Engine {
             *by.entry(step.kernel.name()).or_default() += step.launches().len();
         }
         by
-    }
-
-    /// Floats per tapped row, if drafts may rewind slots.
-    pub(crate) fn draft_taps(&self) -> Result<usize, Error> {
-        if self.stateful {
-            return Err(Error::Stateful);
-        }
-        self.taps.ok_or(Error::Taps)
     }
 
     /// Mask words per pick, if the graph takes masks.
@@ -567,18 +543,9 @@ impl Engine {
         Ok(all)
     }
 
-    /// Floats per tapped row, if the full entry emits taps.
-    pub fn tap_width(&self) -> Option<usize> {
-        self.taps
-    }
-
     /// Maximum sequence length in tokens.
     pub fn context(&self) -> usize {
         self.context
-    }
-
-    pub fn slots(&self) -> usize {
-        self.slots
     }
 
     /// One launch of `rows`: the likeliest token after each.
@@ -655,7 +622,13 @@ impl Engine {
     ) -> Result<usize, Error> {
         let (mut sizes, [filled, _]) = launch_of(rows, picks, self.slots, self.context);
         let upto = &[Context, Segments];
-        let graph = ranks::pick_graph(&self.graph, &self.split, true, filled, &mut sizes);
+        let graph = ranks::pick_graph(
+            (&self.graph, &self.owned, &self.split, &self.split_owned),
+            &self.device,
+            true,
+            filled,
+            &mut sizes,
+        );
         let (plan, _) = self
             .plans
             .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
@@ -818,6 +791,7 @@ impl Engine {
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
         self.check_rows(rows)?;
+        self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) = launch_of(rows, picks, self.slots, self.context);
         // A promotion copies slot 0 alone.
         let solo = rows.iter().all(|r| r.slot == 0);
@@ -829,11 +803,45 @@ impl Engine {
             sizes.push((PEEK, 1));
         }
         let entry = self.entry(&head)?;
+        let allow = entry == self.full && !peek;
+        let graph = ranks::pick_graph(
+            (&self.graph, &self.owned, &self.split, &self.split_owned),
+            &self.device,
+            allow,
+            filled,
+            &mut sizes,
+        );
+        let chunks = if !self.used_attn || self.stateful || peek {
+            0
+        } else if self
+            .split_owned
+            .as_ref()
+            .is_some_and(|(g, _)| std::ptr::eq(graph, g))
+        {
+            2
+        } else if self
+            .owned
+            .as_ref()
+            .is_some_and(|(g, _)| std::ptr::eq(graph, g))
+        {
+            1
+        } else {
+            0
+        };
+        let page = self.lanes.as_ref().map_or(8, |l| l.page);
+        let order = if chunks > 0 && ranks::order_free(graph, entry, wants) {
+            ranks::zigzag_order(filled, chunks, self.device.division().ranks(), page)
+        } else {
+            None
+        };
         // The last row fills out. Copies rewrite its kept row.
-        let last = rows[rows.len() - 1];
+        let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
-            let values = rows.iter().chain(std::iter::repeat(&last));
-            Tensor::u32(vec![filled], values.take(filled).map(of).collect())
+            let data = match &order {
+                Some((perm, _)) => perm.iter().map(|&i| of(&row_at(i))).collect(),
+                None => (0..filled).map(|i| of(&row_at(i))).collect(),
+            };
+            Tensor::u32(vec![filled], data)
         };
         let (mut masks, mut listed, mut edits) = match head {
             Head::Full(masks) => (masks, None, None),
@@ -847,8 +855,16 @@ impl Engine {
                 Role::Positions => column(|r| r.position),
                 Role::Slots => column(|r| r.slot),
                 Role::Picks => {
-                    let tail = picks.last().copied().unwrap_or_default();
-                    let picked = picks.iter().copied().chain(std::iter::repeat(tail));
+                    let map = |p: u32| match &order {
+                        Some((_, inv)) => inv.get(p as usize).copied().unwrap_or(p),
+                        None => p,
+                    };
+                    let tail = picks.last().copied().map(map).unwrap_or_else(|| map(0));
+                    let picked = picks
+                        .iter()
+                        .copied()
+                        .map(map)
+                        .chain(std::iter::repeat(tail));
                     Tensor::u32(vec![wanted], picked.take(wanted).collect())
                 }
                 Role::Allowed => {
@@ -898,8 +914,6 @@ impl Engine {
         if masks.is_some() || edits.is_some() {
             return Err(Error::Mask);
         }
-        let allow = entry == self.full && !peek;
-        let graph = ranks::pick_graph(&self.graph, &self.split, allow, filled, &mut sizes);
         let start = Instant::now();
         let (plan, bound) = self.plans.wanting(
             graph,
@@ -909,6 +923,7 @@ impl Engine {
             &[Context, Segments],
             &self.device,
         )?;
+        let lowered = Instant::now();
         let outputs = plan.outputs.iter().map(|o| o.slot).collect();
         self.runner.replan(plan)?;
         let planned = Instant::now();
@@ -932,6 +947,7 @@ impl Engine {
         let ran = Instant::now();
         let phases = [
             ("engine: plan", start, planned),
+            ("plan: lower", start, lowered),
             ("engine: feed", planned, fed),
             ("engine: steps", fed, ran),
             ("engine: launch", start, ran),
@@ -940,33 +956,6 @@ impl Engine {
             self.runner.note(name, (to - from).as_secs_f64());
         }
         Ok(outputs)
-    }
-
-    /// Seconds per kernel and phase since the last take.
-    pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
-        self.runner.take_profile()
-    }
-
-    /// Prints the profile once every so many launches.
-    fn report(&mut self) {
-        let Some([every, done]) = &mut self.profile else {
-            return;
-        };
-        *done += 1;
-        if *done < *every {
-            return;
-        }
-        let launches = std::mem::take(done);
-        let Some(profile) = self.take_profile() else {
-            return;
-        };
-        match self.control {
-            Some(_) => self.held = Some((launches, profile)),
-            None => eprintln!(
-                "profile of {launches} launches:\n{}",
-                profile.report(launches)
-            ),
-        }
     }
 
     /// Decodes greedily after `request.tokens`, one event per token.
@@ -979,5 +968,25 @@ impl Engine {
         }
         taken.try_iter().for_each(emit);
         Ok(())
+    }
+
+    /// Picks guided ids from full logits without a mask port.
+    pub(crate) fn pick_unmasked(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        allowed: &[Allowed],
+    ) -> Result<Vec<u32>, Error> {
+        let vocab = self.vocab.ok_or(Error::Mask)?;
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let outputs = self.run(rows, picks, Head::Full(None), wants)?;
+        let floats = self.read_floats(outputs[0], picks.len() * vocab)?;
+        let out = floats
+            .chunks_exact(vocab)
+            .zip(allowed)
+            .map(|(row, allow)| sample::argmax(row, Some(allow)))
+            .collect();
+        self.report();
+        Ok(out)
     }
 }

@@ -146,6 +146,30 @@ fn rms_divides_rows() {
     );
 }
 
+/// Lengths 5, 0.5 and 0. Positions straddle the floor.
+#[test]
+fn clip_scale_stages() {
+    let x = vec![3., 4., 0., 0., 0.5, 0., 0., 0., 0., 0., 0., 0.];
+    let x = Tensor::f32(vec![3, 4], x);
+    let at = Tensor::u32(vec![3], vec![1, 7, 2]);
+    let ports = [port([Rows, Hidden], F32), port([Rows], U32)];
+    let out = eval(ports, &[x, at], None, |_, [x, at]| {
+        [x.l2_clip(2.0, 1.0), x.log_scale(&at, 4.0, 0.5)]
+    });
+    let out = out.unwrap();
+    // The epsilon joins the root: 2 / (5 + 1).
+    let zeros = [0.; 4];
+    close(
+        &out[0],
+        &[[1., 4. / 3., 0., 0.], [0.5, 0., 0., 0.], zeros].concat(),
+    );
+    let tau = 1.0 + 0.5 * 2f32.ln();
+    close(
+        &out[1],
+        &[[3., 4., 0., 0.], [0.5 * tau, 0., 0., 0.], zeros].concat(),
+    );
+}
+
 #[test]
 fn hadamard_blocks() {
     let x = vec![1., 2., 3., 4., -1., 0., 2., 5.];
@@ -179,6 +203,7 @@ fn act_values() {
         Act::Softplus,
         Act::Exp,
         Act::Tanh,
+        Act::Gelu,
     ];
     let out = rows(Hidden, vec![-2., 0., 1., 3.], |x| acts.map(|a| x.act(a)));
     close(&out[0], &[0., 0., 1., 3.]);
@@ -193,6 +218,7 @@ fn act_values() {
     let e = std::f32::consts::E;
     close(&out[5], &[0.135_335_28, 1., e, 20.085_537]);
     close(&out[6], &[-0.964_027_6, 0., 0.761_594_2, 0.995_055]);
+    close(&out[7], &[-0.045_500_26, 0., 0.841_344_7, 2.995_950_2]);
 }
 
 #[test]
@@ -239,7 +265,12 @@ fn every_stage_runs() {
             }
             Takes::Positions => {
                 ports.push(port([Rows], U32));
-                inputs.push(Tensor::u32(vec![2], vec![1, 6]));
+                // The second lies past the default log-scale floor.
+                inputs.push(Tensor::u32(vec![2], vec![1, 16383]));
+            }
+            Takes::Axes => {
+                ports.push(port(Shape(vec![Rows.into(), 2u64.into()]), U32));
+                inputs.push(Tensor::u32(vec![2, 2], vec![1, 3, 2, 5]));
             }
             Takes::Bits => {
                 ports.push(port(Shape(vec![Rows.into(), 1u64.into()]), U32));

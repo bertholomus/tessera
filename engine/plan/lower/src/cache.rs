@@ -145,7 +145,7 @@ impl Cache {
         self.plans.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.plans.is_empty()
+    pub fn clear(&mut self) {
+        self.plans.clear();
     }
 }

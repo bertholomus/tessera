@@ -1,7 +1,7 @@
 //! Steps compute rows past their last append only where returned.
 
 use crate::dims::{Dim, DimExpr, DimName, Shape};
-use crate::infer::{ErrorKind, TypeError, infer};
+use crate::infer::{ErrorKind, infer};
 use crate::node::{Composite, EntryKind, Graph, Node, NodeId, Op, Port, Role, Select, View};
 use crate::types::{DType, TensorType};
 use crate::verify::{VerifyError, verify};
@@ -20,10 +20,7 @@ enum Need {
 pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
     let top = |message: String| VerifyError {
         node: None,
-        error: TypeError {
-            kind: ErrorKind::Shape,
-            message,
-        },
+        error: ErrorKind::Shape.err(message),
     };
     let rows = g.dims.iter().find(|d| d.name == Rows);
     let step = g.entries.get(entry).map(|e| e.kind) == Some(EntryKind::Step);
@@ -43,6 +40,9 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
         }
     }
     for o in &g.entries[entry].outputs {
+        if o.role == Role::Taps {
+            continue;
+        }
         let at = o.node.0 as usize;
         if need[at] == Need::All {
             if !gatherable(&g.node(o.node).ty) {
@@ -131,8 +131,12 @@ fn sweep(g: &Graph, entry: usize, forced: &[bool]) -> Vec<Need> {
         }
     }
     for (e, en) in g.entries.iter().enumerate() {
-        let want = if e == entry { Need::Picked } else { Need::All };
         for o in &en.outputs {
+            let want = if e == entry && o.role != Role::Taps {
+                Need::Picked
+            } else {
+                Need::All
+            };
             let at = &mut need[o.node.0 as usize];
             *at = (*at).max(want);
         }
@@ -181,7 +185,7 @@ fn rowwise(op: &Op, j: usize, arg: &TensorType) -> bool {
         Op::Select(Select::Take | Select::TopK { .. }) => true,
         Op::Select(Select::Gather) => j == 1,
         Op::Matmul => j == 0 || arg.rank() >= 3,
-        Op::Attend(a) => j != 1 && j != 2 && a.sinks_arg() != Some(j),
+        Op::Attend(a) => j != 1 && j != 2 && (a.sinks_arg() != Some(j) || arg.rank() > 1),
         Op::Mean(axis) | Op::Mix(axis) => *axis != 0,
         Op::Input { .. }
         | Op::Weight(_)
@@ -282,7 +286,9 @@ fn rebuild(g: &Graph, entry: usize, need: &[Need], anchors: &[Option<usize>]) ->
     for (e, en) in out.entries.iter_mut().enumerate() {
         for o in &mut en.outputs {
             let was = o.node.0 as usize;
-            o.node = gathered[was].filter(|_| e == entry).unwrap_or(map[was]);
+            o.node = gathered[was]
+                .filter(|_| e == entry && o.role != Role::Taps)
+                .unwrap_or(map[was]);
         }
     }
     for r in &mut out.regions {

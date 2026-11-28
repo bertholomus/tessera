@@ -3,7 +3,7 @@ name: PR body
 # Squash merges copy the PR body into the commit message.
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
 
 concurrency:
   group: pr-body-${{ github.ref }}
@@ -12,7 +12,10 @@ concurrency:
 jobs:
   coauthors:
     # No Co-Authored-By lines crediting AI tools.
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft != true
+    # An orble runner for this org's branches. A fork's code runs on
+    # a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     steps:
       - uses: actions/checkout@v4
       - env:

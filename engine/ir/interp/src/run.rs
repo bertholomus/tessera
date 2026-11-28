@@ -316,7 +316,10 @@ fn own_args<'a>(
     r: usize,
 ) -> Vec<Cow<'a, Tensor>> {
     let ty = |a: &NodeId| &g.node(*a).ty;
-    let owned = n.args.iter().find(|a| ty(a).placement == Placement::Owned);
+    let owned = n
+        .args
+        .iter()
+        .find(|a| ty(a).placement == Placement::Owned { axis: 0 });
     let lead = owned.map(|a| (&ty(a).shape.0[0], n.args.iter().position(|b| b == a)));
     let mut out = Vec::with_capacity(args.len());
     for (at, (a, t)) in n.args.iter().zip(args).enumerate() {
@@ -426,9 +429,9 @@ fn run_on(
                 want[axis as usize] = part(parts, axis, whole[axis as usize], r)?.1;
             }
         }
-        if n.ty.placement == Placement::Owned {
+        if let Placement::Owned { axis } = n.ty.placement {
             for (r, want) in wants.iter_mut().enumerate() {
-                want[0] = parts.rows(whole[0], r).1;
+                want[axis as usize] = parts.rows(whole[axis as usize], r).1;
             }
         }
         let mut outs: Vec<Tensor> = Vec::with_capacity(ranks);
@@ -508,6 +511,7 @@ fn run_on(
                 Stage::AllReduce => vec![all_reduce(&num, &outs)?; ranks],
                 Stage::ReduceScatter => scatter(&all_reduce(&num, &outs)?, parts),
                 Stage::GatherRows => vec![gather_rows(&outs)?; ranks],
+                Stage::OwnRows => scatter(&outs[0], parts),
                 _ => vec![all_gather(&outs)?; ranks],
             };
             let rest = &row.0[at + 1..];
@@ -674,22 +678,25 @@ impl Context<'_> {
             Op::Input { .. } => Err(Error::Unsupported("another entry's input".into())),
             Op::Weight(i) => weight(&self.weights[*i as usize]),
             Op::Matmul => cpu::matmul(num, args[0], args[1]),
+            Op::Attend(a) if a.packed() => {
+                cpu::attend_packed(num, a, [args[0], args[1], args[2]], args[3])
+            }
             Op::Attend(a) if a.ragged => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let sinks = a.sinks_arg().map(|i| args[i]);
+                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
                 cpu::attend_rows(
                     num,
                     a,
                     [args[0], args[1], args[2]],
                     [args[3], args[4]],
                     keys,
-                    sinks,
+                    extra,
                 )
             }
             Op::Attend(a) => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let sinks = a.sinks_arg().map(|i| args[i]);
-                cpu::attend(num, a, [args[0], args[1], args[2]], keys, sinks)
+                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
+                cpu::attend(num, a, [args[0], args[1], args[2]], keys, extra)
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
             Op::Delta(d) => cpu::delta(num, d, [args[0], args[1], args[2], args[3], args[4]]),

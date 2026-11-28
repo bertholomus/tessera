@@ -1,6 +1,7 @@
 //! Runs lowered plans on the host or a GPU.
 
 mod cache;
+pub mod check;
 mod cpu;
 mod device;
 mod grid;
@@ -28,11 +29,14 @@ pub mod sizer;
 pub mod testing;
 
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
-pub use held::{Held, Holds};
+pub use held::Held;
 pub use loopback::Loopback;
-pub use profile::{Marks, Profile, Ranks, Region, Spent};
+pub use overrides::{set_flattener, text as kernel_text};
+pub use profile::{Marks, Profile, Ranks, Spent};
 pub use rank::{Rank, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
+pub(crate) use tessera_engine_comm::{Backed, HostPool};
+pub use tessera_gpukit::device::KernelAttrs;
 
 /// A failure while loading or running a plan.
 #[derive(Debug, thiserror::Error)]
@@ -118,6 +122,8 @@ pub enum Error {
     Streaming { planned: u64, budget: u64 },
     #[error("a sizing runner runs nothing")]
     Sizing,
+    #[error("runner state is inconsistent after an earlier failure")]
+    Inconsistent,
     #[error("the input list does not match the plan")]
     InputCount,
     #[error("input {0} does not match the plan")]
@@ -134,7 +140,7 @@ use tessera_lower::{Arg, Plan};
 
 /// This build's GPU, when it can run kernels here.
 pub fn gpu() -> Option<Backend> {
-    tessera_gpukit::backend::picked()
+    check::backend().or_else(tessera_gpukit::backend::picked)
 }
 
 /// Applies cache, device and compiler settings to the GPU runtime.
@@ -206,6 +212,9 @@ impl tessera_gpukit::backend::OnGpu for Free {
 
 /// The platform a runner for `settings` would report.
 pub(crate) fn asked(settings: &Settings) -> Option<tessera_gpukit::Platform> {
+    if let Some(platform) = check::platform() {
+        return Some(platform);
+    }
     configure(settings);
     tessera_gpukit::backend::dispatch(settings.gpu(), Asked).ok()?
 }
@@ -231,7 +240,6 @@ impl<D: tessera_gpukit::device::Device> Pinning for Pin<D> {
         Ok(tessera_engine_comm::Pinned {
             host: host as *mut u8,
             device,
-            len,
         })
     }
 
@@ -243,6 +251,9 @@ impl<D: tessera_gpukit::device::Device> Pinning for Pin<D> {
 /// A runner on the GPU `settings` picks, or the host.
 pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
     configure(settings);
+    if let Some(checker) = check::open(&plan) {
+        return Ok(checker);
+    }
     if let Some(sizer) = sizer::Sizer::open(&plan, settings) {
         return Ok(sizer);
     }
