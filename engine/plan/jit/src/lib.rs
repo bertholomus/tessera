@@ -15,7 +15,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tessera_codegen::ir::Body;
+use tessera_codegen::ir::{Body, Param};
 use tessera_codegen::{Dialect, hash};
 
 pub use runtime::{Arg, Buf, Ctx, Entry, failure};
@@ -88,10 +88,13 @@ helpers! {
     stage_f32(P, P, P, P, I32, F32, P, P, P);
     dots_f32(P, P, P, P, P, P, P, P, P, P, P, P, P);
     dots_bf16(P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dots_f16(P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dots_fp8(P, P, P, P, P, P, P, P, P, P, P, P, P);
     st_f32(P, P, P, F32);
     st_bf16(P, P, P, F32);
     st_fp8(P, P, P, F32);
     st_u32(P, P, P, I32);
+    st_u8(P, P, P, I32);
     word(P, P, P) -> I32;
     half(P, P, P) -> I32;
     exp(F32) -> F32;
@@ -109,6 +112,7 @@ helpers! {
     bf16_pair(F32, F32) -> I32;
     round_f16(F32) -> F32;
     round_e4m3(F32) -> F32;
+    to_e4m3(F32) -> I32;
     shfl_xor(P, P, P, P, P);
     sum32(P, P, P, P);
     tiles_new(P, P, P, P) -> P;
@@ -160,7 +164,14 @@ fn module() -> Result<JITModule, String> {
 /// `body` as host code. Compiled once per distinct text.
 pub fn compile(body: &Body) -> Result<Entry, String> {
     static CACHE: OnceLock<Mutex<HashMap<u64, Result<Entry, String>>>> = OnceLock::new();
-    let key = hash(&body.text().render(Dialect::Cuda));
+    let mut rendered = body.text().render(Dialect::Cuda);
+    for p in &body.params {
+        if let Param::Buffer { form, .. } = p {
+            rendered.push(':');
+            rendered.push_str(form.name());
+        }
+    }
+    let key = hash(&rendered);
     let cache = CACHE.get_or_init(Mutex::default);
     if let Some(found) = cache.lock().expect("compile cache").get(&key) {
         return found.clone();

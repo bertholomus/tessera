@@ -79,6 +79,26 @@ pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
     form.name() == "f32"
 }
 
+/// Appends optional BF16 input, output, and epilogue `#define` flags.
+pub fn io_defs<'a>(
+    base: impl IntoIterator<Item = (&'a str, usize)>,
+    x_bf16: bool,
+    y_bf16: bool,
+    o_bf16: bool,
+) -> Vec<(&'a str, usize)> {
+    let mut defs: Vec<_> = base.into_iter().collect();
+    if x_bf16 {
+        defs.push(("X_BF16", 1));
+    }
+    if y_bf16 {
+        defs.push(("Y_BF16", 1));
+    }
+    if o_bf16 {
+        defs.push(("O_BF16", 1));
+    }
+    defs
+}
+
 /// Flattens one built-in kernel source into a static string.
 pub fn flatten_for(backend: Backend, name: &str, kernel: &str) -> &'static str {
     let flat = flatten(name, kernel, &|_| None, &Options::plain(backend));
@@ -112,10 +132,7 @@ pub fn cuda_source_with<'a>(
     entry: &'static str,
     defs: impl IntoIterator<Item = (&'a str, usize)>,
 ) -> tessera_lower::Source {
-    tessera_lower::Source::Fixed {
-        text: tessera_lower::ByBackend(["", cuda_prefixed(base, defs), ""]),
-        entry,
-    }
+    tessera_lower::Source::cuda(cuda_prefixed(base, defs), entry)
 }
 
 /// A name a kernel may import after `<tessera/1/`.

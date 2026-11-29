@@ -99,8 +99,6 @@ pub enum Error {
     Kept(#[from] tessera_kv::Error),
     #[error("kv store: {0}")]
     Store(std::io::Error),
-    #[error("a slot's next row is in another run's page")]
-    SharedPage,
     #[error("the graph has no entry that scores these ids")]
     Scores,
     #[error("a bucketed dimension sits inside a larger axis")]
@@ -176,6 +174,18 @@ pub trait Hooks {
     /// The page table, when kept rows are paged.
     fn lanes(&self) -> Option<&Lanes>;
     fn lanes_mut(&mut self) -> Option<&mut Lanes>;
+    /// Minimum physical pages for dynamic paged KV resize.
+    fn min_pool_pages(&self) -> usize {
+        0
+    }
+    /// Maximum physical pages for dynamic paged KV resize.
+    fn max_pool_pages(&self) -> usize {
+        0
+    }
+    /// Resizes the physical paged KV pool, preserving live pages.
+    fn resize_kv_pool(&mut self, _target_pages: usize) -> Result<usize, Error> {
+        Ok(0)
+    }
     /// The runner, to read device buffers.
     fn runner(&self) -> &dyn Run;
     /// Copies `bytes` from device address `src` into `dst`.
@@ -194,6 +204,13 @@ pub trait Hooks {
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
     /// Grows paged slots for `rows`, syncing host KV pages.
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
+    /// Copies leading rows of shared KV pages on this runner.
+    fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+        sparse: Option<bool>,
+    ) -> Result<(), Error>;
     /// Restores prefix pages from the KV store past `skip`.
     fn restore_kv(
         &mut self,

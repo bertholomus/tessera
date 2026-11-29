@@ -2,11 +2,10 @@
 
 mod disk;
 pub mod exlr8;
-mod exlr8_experts;
 #[cfg(test)]
 mod exlr8_experts_test;
-mod exlr8_pack;
-mod exlr8_shard;
+#[cfg(test)]
+mod exlr8_fixture;
 #[cfg(test)]
 mod exlr8_test;
 mod file;
@@ -25,9 +24,9 @@ mod offer;
 #[cfg(test)]
 mod offer_test;
 mod pickle;
-mod quant;
 #[cfg(test)]
-mod quant_test;
+mod pickle_test;
+mod quant;
 mod st_write;
 mod torch;
 #[cfg(test)]
@@ -46,7 +45,7 @@ use std::path::Path;
 pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error> {
     if path.is_file() {
         return match path.extension().and_then(|e| e.to_str()) {
-            Some("safetensors") => Ok(Box::new(File::open(path)?)),
+            Some("safetensors") => quant::wrap_file(path, File::open(path)?),
             Some("pt" | "pth" | "bin") => Ok(Box::new(Torch::open(path)?)),
             _ => Ok(Box::new(Gguf::open(path)?)),
         };

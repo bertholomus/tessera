@@ -3,9 +3,73 @@
 use super::*;
 
 const MX8_SMEM: usize = 2 * (128 * 36 + 128 * 32 + 128) * 4;
+const MX8_SMEM_IX: usize = 2 * (128 * 36 + 128 * 36) * 4;
 
-pub(super) fn mxfp8_pre_len(m: usize, k: usize) -> usize {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum MxIo {
+    F32,
+    Bf16,
+    Mxfp8,
+}
+
+impl MxIo {
+    pub(super) fn from_flags(bf16: bool, mx8: bool) -> Self {
+        if mx8 {
+            Self::Mxfp8
+        } else if bf16 {
+            Self::Bf16
+        } else {
+            Self::F32
+        }
+    }
+
+    pub(super) fn matches(self, form: &dyn Stored) -> bool {
+        match self {
+            Self::F32 => form.name() == "f32",
+            Self::Bf16 => form.name() == "bf16",
+            Self::Mxfp8 => form.name() == "mxfp8",
+        }
+    }
+
+    pub(super) fn elem_bytes(self) -> f64 {
+        match self {
+            Self::F32 => 4.0,
+            Self::Bf16 => 2.0,
+            Self::Mxfp8 => 33.0 / 32.0,
+        }
+    }
+}
+
+fn mxfp8_pre_len(m: usize, k: usize) -> usize {
     (m * k / 128) * 33
+}
+
+fn mx8_defs(
+    blk: Option<(&'static str, u32)>,
+    x_io: MxIo,
+    y_io: MxIo,
+    o_io: MxIo,
+) -> Vec<(&'static str, usize)> {
+    let mut base = vec![("PRE_ONLY_MX8", 1)];
+    if let Some((name, val)) = blk {
+        base.push((name, val as usize));
+    }
+    let mut defs = io_defs(
+        base,
+        x_io == MxIo::Bf16,
+        y_io == MxIo::Bf16,
+        o_io == MxIo::Bf16,
+    );
+    if x_io == MxIo::Mxfp8 {
+        defs.push(("X_MXFP8", 1));
+    }
+    if y_io == MxIo::Mxfp8 {
+        defs.push(("Y_MXFP8", 1));
+    }
+    if o_io == MxIo::Mxfp8 {
+        defs.push(("O_MXFP8", 1));
+    }
+    defs
 }
 
 /// Quantizes activations once into packed E4M3 and UE8M0 scales.
@@ -20,7 +84,12 @@ pub(super) fn mxfp8_pre_len(m: usize, k: usize) -> usize {
     order = Order::PerConfig,
     source = prefill_source_with(
         "tessera_mm_mxfp8_prep",
-        x_defs(self.min_blocks.map(|v| ("MM_PREP_BLK", v as usize)), self.x_bf16),
+        mx8_defs(
+            self.min_blocks.map(|v| ("MM_PREP_BLK", v)),
+            MxIo::from_flags(self.x_bf16, false),
+            MxIo::F32,
+            MxIo::F32,
+        ),
     ),
     launches = mx8_prep_launches,
     shape = Shape::grid(((self.k / 32).div_ceil(32), self.m), 256),
@@ -29,11 +98,11 @@ pub(super) fn mxfp8_pre_len(m: usize, k: usize) -> usize {
     shared,
     unproven,
 )]
-pub(super) struct Mxfp8Prep {
-    pub(super) m: usize,
-    pub(super) k: usize,
-    pub(super) min_blocks: Option<u32>,
-    pub(super) x_bf16: bool,
+struct Mxfp8Prep {
+    m: usize,
+    k: usize,
+    min_blocks: Option<u32>,
+    x_bf16: bool,
 }
 
 fn mx8_prep_accepts(p: &Mxfp8Prep, _: usize, form: &dyn Stored) -> bool {
@@ -82,7 +151,7 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     work = self.m * self.n * self.k,
     accepts = mx8_mm_accepts,
     emits = mx8_mm_emits,
-    needs = mx8_mm_needs(),
+    needs = mx8_mm_needs(self),
     order = Order::PerConfig,
     source = prefill_source_with(
         if self.ks > 1 {
@@ -90,18 +159,18 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
         } else {
             "tessera_mm_mxfp8_mx8"
         },
-        io_defs(
+        mx8_defs(
             self.min_blocks.map(|v| {
                 let def = if self.ks > 1 {
                     "MM_MX8_SK_BLK"
                 } else {
                     "MM_MX8_BLK"
                 };
-                (def, v as usize)
+                (def, v)
             }),
-            false,
-            self.y_bf16,
-            self.o_bf16,
+            MxIo::from_flags(false, self.x_mx8),
+            self.y_io,
+            self.o_io,
         ),
     ),
     launches = mx8_mm_launches,
@@ -109,35 +178,47 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     load = mx8_mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.form.name(),
-        self.y_bf16, self.o_bf16,
+        self.x_mx8, self.y_io, self.o_io,
     )),
     unproven,
 )]
-pub(super) struct Mxfp8Mx8 {
-    pub(super) m: usize,
-    pub(super) n: usize,
-    pub(super) k: usize,
-    pub(super) ks: usize,
-    pub(super) mode: u32,
-    pub(super) min_blocks: Option<u32>,
-    pub(super) y_bf16: bool,
-    pub(super) o_bf16: bool,
-    pub(super) form: &'static dyn Stored,
+struct Mxfp8Mx8 {
+    m: usize,
+    n: usize,
+    k: usize,
+    ks: usize,
+    mode: u32,
+    min_blocks: Option<u32>,
+    x_mx8: bool,
+    y_io: MxIo,
+    o_io: MxIo,
+    form: &'static dyn Stored,
 }
 
 fn mx8_mm_accepts(k: &Mxfp8Mx8, input: usize, form: &dyn Stored) -> bool {
-    weight_io_accepts(input, false, k.o_bf16, k.form, form)
+    match input {
+        0 => {
+            if k.x_mx8 {
+                form.name() == "mxfp8"
+            } else {
+                form.name() == "f32"
+            }
+        }
+        1 => form.name() == k.form.name(),
+        2 => k.o_io.matches(form),
+        _ => form.name() == "f32",
+    }
 }
 
 fn mx8_mm_emits(k: &Mxfp8Mx8, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
+    k.y_io.matches(form)
 }
 
-fn mx8_mm_needs() -> Needs {
+fn mx8_mm_needs(k: &Mxfp8Mx8) -> Needs {
     Needs {
         lanes: 32,
         group_bytes: 0,
-        dynamic_shared: MX8_SMEM,
+        dynamic_shared: if k.x_mx8 { MX8_SMEM_IX } else { MX8_SMEM },
         group_threads: 256,
         compiler: true,
         lacks: CUDA_LACKS,
@@ -148,23 +229,23 @@ fn mx8_mm_needs() -> Needs {
 
 fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
     let groups = k.n.div_ceil(128) * k.ks * k.m.div_ceil(128);
-    let o_elem = if k.o_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let o_elem = k.o_io.elem_bytes();
+    let y_elem = k.y_io.elem_bytes();
     let mut reads = vec![
         k.form.bytes(k.n * k.k) as f64,
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
     if matches!(k.mode, 1 | 3 | 4) {
-        reads.push((o_elem * k.m * k.n) as f64);
+        reads.push(o_elem * (k.m * k.n) as f64);
     } else if k.mode == 2 {
-        reads.push((o_elem * k.n) as f64);
+        reads.push(o_elem * k.n as f64);
     }
     let mut load = Load {
         threads: groups * 256,
         group: 256,
         trips: k.k as f64 / (128.0 * k.ks as f64),
         reads,
-        written: (y_elem * k.ks * k.m * k.n) as f64,
+        written: y_elem * (k.ks * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     };
@@ -177,7 +258,7 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
 
 fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     let shape = k.shape().expect("a grid");
-    let other = if matches!(k.mode, 1..=4) {
+    let other = if has_other(k.mode) {
         step.read(2)
     } else {
         step.read(0)
@@ -196,4 +277,183 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(k.ks));
     }
     vec![Launch { args, shape }]
+}
+
+/// Split-K reduction with optional MXFP8 epilogue and output quantization.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_mm_reduce_mx8",
+    sizes = [self.m, self.n, self.ks],
+    work = self.m * self.n * self.ks,
+    accepts = mx8_red_accepts,
+    emits = mx8_red_emits,
+    needs = mx8_prep_needs(),
+    order = Order::PerConfig,
+    source = prefill_source_with(
+        "tessera_mm_reduce_mx8",
+        mx8_defs(
+            self.min_blocks.map(|v| ("MM_PREP_BLK", v)),
+            MxIo::F32,
+            self.y_io,
+            self.o_io,
+        ),
+    ),
+    launches = mx8_red_launches,
+    shape = Shape::grid(((self.n / 4).div_ceil(256), self.m), 256),
+    load = mx8_red_load,
+    load_key = tessera_lower::load_key((
+        self.m, self.n, self.ks, self.mode, self.min_blocks, self.y_io, self.o_io,
+    )),
+    unproven,
+)]
+pub(super) struct Mxfp8Reduce {
+    pub(super) m: usize,
+    pub(super) n: usize,
+    pub(super) ks: usize,
+    pub(super) mode: u32,
+    pub(super) min_blocks: Option<u32>,
+    pub(super) y_io: MxIo,
+    pub(super) o_io: MxIo,
+}
+
+fn mx8_red_accepts(r: &Mxfp8Reduce, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        1 => r.o_io.matches(form),
+        _ => form.name() == "f32",
+    }
+}
+
+fn mx8_red_emits(r: &Mxfp8Reduce, form: &dyn Stored) -> bool {
+    r.y_io.matches(form)
+}
+
+fn mx8_red_load(r: &Mxfp8Reduce, _: usize) -> Option<Load> {
+    let o_elem = r.o_io.elem_bytes();
+    let y_elem = r.y_io.elem_bytes();
+    let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
+    if matches!(r.mode, 1 | 3 | 4) {
+        reads.push(o_elem * (r.m * r.n) as f64);
+    } else if r.mode == 2 {
+        reads.push(o_elem * r.n as f64);
+    }
+    Some(Load {
+        threads: (r.n / 4).div_ceil(256) * r.m * 256,
+        group: 256,
+        trips: r.ks as f64,
+        reads,
+        written: y_elem * (r.m * r.n) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn mx8_red_launches(r: &Mxfp8Reduce, step: &Step) -> Vec<Launch> {
+    let shape = r.shape().expect("a grid");
+    let other = if has_other(r.mode) {
+        step.read(1)
+    } else {
+        step.read(0)
+    };
+    let args = vec![
+        step.read(0),
+        other,
+        step.out(),
+        Arg::count(r.m),
+        Arg::count(r.n),
+        Arg::count(r.ks),
+        Arg::value(&r.mode),
+    ];
+    vec![Launch { args, shape }]
+}
+
+fn draft_mx8(site: MmSite, epi: Epi) -> Vec<Draft> {
+    let mut drafts = Vec::with_capacity(3);
+    let x_read = if site.x_mx8 {
+        Read::Node(site.x)
+    } else {
+        let prep = Mxfp8Prep {
+            m: site.m,
+            k: site.k,
+            min_blocks: site.prep_min_blocks,
+            x_bf16: site.x_bf16,
+        };
+        drafts.push(Draft::new(
+            prep,
+            [Read::Node(site.x)],
+            mxfp8_pre_len(site.m, site.k),
+        ));
+        Read::Draft(0)
+    };
+    let mm_idx = drafts.len();
+    if site.ks > 1 {
+        let mm = Mxfp8Mx8 {
+            m: site.m,
+            n: site.n,
+            k: site.k,
+            ks: site.ks,
+            mode: 0,
+            min_blocks: site.min_blocks,
+            x_mx8: site.x_mx8,
+            y_io: MxIo::F32,
+            o_io: MxIo::F32,
+            form: site.form,
+        };
+        drafts.push(Draft::new(
+            mm,
+            [x_read, Read::Node(site.w)],
+            site.ks * site.m * site.n,
+        ));
+        drafts.push(site.reduce_draft(mm_idx, epi));
+        return drafts;
+    }
+    let mm = Mxfp8Mx8 {
+        m: site.m,
+        n: site.n,
+        k: site.k,
+        ks: 1,
+        mode: epi.mode,
+        min_blocks: site.min_blocks,
+        x_mx8: site.x_mx8,
+        y_io: MxIo::from_flags(epi.y_bf16, epi.y_mx8),
+        o_io: MxIo::from_flags(epi.o_bf16, epi.o_mx8),
+        form: site.form,
+    };
+    let reads = [x_read, Read::Node(site.w)]
+        .into_iter()
+        .chain(epi.other.map(Read::Node));
+    drafts.push(Draft::new(mm, reads, site.m * site.n));
+    drafts
+}
+
+fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let mut site = mm_site_mx8(tree, mat)?;
+    if site.form.name() != "mxfp8" || site.m < knob(tree, "fast_mm_mxfp8_mx8", "min_rows", 64) {
+        return None;
+    }
+    let chunks = site.k / 512;
+    let set = set_ks(tree, "fast_mm_mxfp8_mx8_sk", chunks)
+        .or_else(|| set_ks(tree, "fast_mm_mxfp8_sk", chunks));
+    let min_g = knob(tree, "fast_mm_mxfp8_mx8", "min_groups", 40);
+    let target = knob(tree, "fast_mm_mxfp8_mx8", "target_groups", 64);
+    site.ks = set.unwrap_or_else(|| mxfp8_tile_ks(site.m, site.n, site.k, 128, min_g, 24, target));
+    let mx_rule = if site.ks > 1 {
+        "fast_mm_mxfp8_mx8_sk"
+    } else {
+        "fast_mm_mxfp8_mx8"
+    };
+    site.min_blocks = tree.knobs.get(mx_rule, "min_blocks").map(|v| v as u32);
+    site.prep_min_blocks = tree
+        .knobs
+        .get("fast_mm_mxfp8_mx8", "prep_min_blocks")
+        .map(|v| v as u32);
+    site.reduce_min_blocks = tree
+        .knobs
+        .get("fast_mm_mxfp8_mx8_sk", "reduce_min_blocks")
+        .map(|v| v as u32);
+    Some(site)
+}
+
+pub(crate) fn propose_mm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_mm_site(tree, at, mx8_site)?;
+    Some(draft_mx8(site, epi))
 }
