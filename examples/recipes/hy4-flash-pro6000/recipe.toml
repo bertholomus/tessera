@@ -3,7 +3,7 @@ name = "hy4-flash-pro6000"
 about = "Hy4-flash exlr8 k4 for 1x RTX PRO 6000 (96 GB) at 1M context"
 
 [weights]
-path = "weights"
+hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@966012880356ccc9f5edf90360c676d43e579ecb"
 
 [serve]
 task = "generate"

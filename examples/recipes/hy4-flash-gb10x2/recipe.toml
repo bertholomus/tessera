@@ -3,7 +3,7 @@ name = "hy4-flash-gb10x2"
 about = "Hy4-flash exlr8 k4 for 2x GB10 TP=2 with 8M pooled FP8 KV"
 
 [weights]
-path = "weights"
+hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@966012880356ccc9f5edf90360c676d43e579ecb"
 
 [serve]
 task = "generate"
