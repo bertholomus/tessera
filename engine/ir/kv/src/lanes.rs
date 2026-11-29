@@ -384,7 +384,7 @@ impl Lanes {
     /// Page table for `slots`, backed by `pool` physical pages.
     pub fn new(page: usize, entries: usize, slots: usize, pool: usize) -> Self {
         let pool = pool.max(1);
-        let table = match pool < entries {
+        let table = match slots > 1 && pool < entries {
             true => vec![0; entries],
             false => (0..entries as u32).collect(),
         };
@@ -420,6 +420,17 @@ impl Lanes {
     /// Whether `TIER_HOST` mapping is active.
     pub fn tiered(&self) -> bool {
         self.tier.is_some()
+    }
+
+    /// Physical VRAM page backing logical `page`, if resident in VRAM.
+    pub fn vram_page(&self, page: u32) -> Option<u32> {
+        match &self.tier {
+            None => Some(page),
+            Some(t) => match t.at(page) {
+                Some(Loc::Vram(v) | Loc::Leaving(v)) => Some(v),
+                _ => None,
+            },
+        }
     }
 
     /// Enables `TIER_HOST` mapping backed by `host_pages` pinned host pages.
@@ -474,6 +485,11 @@ impl Lanes {
         }
     }
 
+    /// Updates physical pool size after a dynamic KV resize.
+    pub fn set_pool(&mut self, pool: usize) {
+        self.pool = pool.max(1);
+    }
+
     /// Whether slots share fewer physical pages than full capacity.
     pub fn shared(&self) -> bool {
         self.pool < self.table.entries.len() || self.index_table.is_some()
@@ -487,7 +503,8 @@ impl Lanes {
         if let Some(idx) = &mut self.index_table {
             idx.fill(|_| 0);
         }
-        let shared = self.shared();
+        let multi = self.table.dirty.len() > 1;
+        let shared = (multi && self.pool < self.table.entries.len()) || self.index_table.is_some();
         self.table.fill(|i| if shared { 0 } else { i as u32 });
     }
 

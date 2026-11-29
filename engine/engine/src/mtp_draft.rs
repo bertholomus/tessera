@@ -128,12 +128,33 @@ impl MtpDrafter {
         self.hidden
     }
 
+    /// Copies leading rows of shared KV pages on this drafter.
+    pub(crate) fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+    ) -> Result<(), Error> {
+        self.core
+            .runner
+            .copy_kept_pages(page, copies, None)?
+            .then_some(())
+            .ok_or(Error::RowPlace)
+    }
+
     pub(crate) fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }
 
     pub(crate) fn lanes_mut(&mut self) -> Option<&mut Lanes> {
         self.core.lanes.as_mut()
+    }
+
+    pub(crate) fn max_pool_pages(&self) -> usize {
+        self.core.max_pool_pages
+    }
+
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        self.core.resize_kv_pool(target_pages)
     }
 
     /// Number of cached plan hits in the MTP drafter.

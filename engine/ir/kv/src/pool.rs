@@ -124,6 +124,41 @@ impl Pool {
         Ok(self.run(run)?.tag)
     }
 
+    /// Physical pages currently in the pool.
+    pub fn pages_total(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Rows per physical page.
+    pub fn page_size(&self) -> usize {
+        self.page
+    }
+
+    /// Adds physical pages without moving any existing pages.
+    pub fn expand(&mut self, new_pages: usize) {
+        let old = self.live.len();
+        if new_pages <= old {
+            return;
+        }
+        self.live.resize(new_pages, 0);
+        self.kept.resize(new_pages, 0);
+        self.free.extend(old as u32..new_pages as u32);
+        debug_assert!(self.consistent());
+    }
+
+    /// Shrinks an idle pool down to `new_pages`.
+    pub fn shrink(&mut self, new_pages: usize) -> bool {
+        if new_pages >= self.live.len() || self.slots.iter().any(|s| s.run.is_some()) {
+            return false;
+        }
+        self.live.truncate(new_pages);
+        self.kept.truncate(new_pages);
+        self.free = (0..new_pages as u32).collect();
+        self.freed.retain(|&p| (p as usize) < new_pages);
+        debug_assert!(self.consistent());
+        true
+    }
+
     /// Free pages, and pages that only retained runs hold.
     pub fn spare(&self) -> usize {
         self.free.len() + self.reclaimable
@@ -239,13 +274,18 @@ impl Pool {
         let last = self.run_mut(at).pages.last().copied();
         if let Some(from) = last.filter(|p| written > 0 && self.holders(*p) > 1) {
             let to = self.take();
-            self.unhold(from, false);
-            *self.run_mut(at).pages.last_mut().expect("a last page") = to;
-            copies.push(PageCopy {
-                from,
-                to,
-                rows: written,
-            });
+            // Eviction in `take` can leave this run sole holder.
+            if self.holders(from) > 1 {
+                self.unhold(from, false);
+                *self.run_mut(at).pages.last_mut().expect("a last page") = to;
+                copies.push(PageCopy {
+                    from,
+                    to,
+                    rows: written,
+                });
+            } else {
+                self.unhold(to, false);
+            }
         }
         for _ in self.run_mut(at).pages.len()..self.span(rows) {
             let page = self.take();

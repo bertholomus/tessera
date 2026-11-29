@@ -164,6 +164,18 @@ impl Hooks for Engine {
         self.lanes.as_mut()
     }
 
+    fn min_pool_pages(&self) -> usize {
+        self.min_pool_pages()
+    }
+
+    fn max_pool_pages(&self) -> usize {
+        self.max_pool_pages()
+    }
+
+    fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        Engine::resize_kv_pool(self, target_pages)
+    }
+
     fn runner(&self) -> &dyn Run {
         self.runner.as_ref()
     }
@@ -225,10 +237,32 @@ impl Hooks for Engine {
         let Some(lanes) = &mut self.lanes else {
             return Ok(());
         };
+        let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
         let runner = &mut self.runner;
-        kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
+        let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
             Ok(runner.move_kv_pages(kind, pairs)?)
-        })
+        })?;
+        for &(page, copy, sparse) in &copies {
+            if !runner.copy_kept_pages(page, &[copy], sparse)? {
+                return Err(Error::RowPlace);
+            }
+            if lead {
+                self.pending_copies.push((page, copy, sparse));
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+        sparse: Option<bool>,
+    ) -> Result<(), Error> {
+        self.runner
+            .copy_kept_pages(page, copies, sparse)?
+            .then_some(())
+            .ok_or(Error::RowPlace)
     }
 
     fn restore_kv(

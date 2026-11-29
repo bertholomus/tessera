@@ -196,11 +196,11 @@ impl Held {
 
     /// `bytes` into `slot` starting at byte `offset`.
     pub fn upload_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
-        assert!(offset + bytes.len() <= slot.bytes(), "upload_at past slot");
-        let at = self.bound[slot.buffer as usize];
-        Ok(self.all[at]
-            .backing_mut()
-            .upload(slot.start() + offset, bytes)?)
+        let span = self.span(slot);
+        let ok = offset <= span && bytes.len() <= span - offset;
+        assert!(ok, "upload_at past slot");
+        let back = self.all[self.bound[slot.buffer as usize]].backing_mut();
+        Ok(back.upload(slot.start() + offset, bytes)?)
     }
 
     /// Reads raw bytes from `slot` starting `offset` bytes in.
@@ -298,9 +298,9 @@ impl Held {
 
     /// The slot's bytes in place, when the host addresses them.
     pub fn mapped_slot(&mut self, slot: Slot) -> Option<&mut [u8]> {
-        let at = self.bound[slot.buffer as usize];
+        let (at, span) = (self.bound[slot.buffer as usize], self.span(slot));
         let all = self.all[at].backing_mut().mapped_mut()?;
-        all.get_mut(slot.start()..slot.start() + slot.bytes())
+        all.get_mut(slot.start()..slot.start() + span)
     }
 
     pub fn view_mut(&mut self, slot: Slot) -> ViewMut<'_> {
@@ -468,8 +468,8 @@ impl Held {
         alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
     ) -> Result<bool, Error> {
         let mut retired = Vec::new();
-        self.bind_sized(plan, |_, _| None, &mut retired, alloc)?;
-        Ok(!retired.is_empty())
+        let replaced = self.bind_sized(plan, |_, _| None, &mut retired, alloc)?;
+        Ok(replaced || !retired.is_empty())
     }
 
     /// As `bind`, appending retired buffers for caller-deferred drop.
@@ -479,7 +479,7 @@ impl Held {
         sized: impl Fn(u32, Option<u8>) -> Option<usize>,
         retired: &mut Vec<Buffer>,
         mut alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let count = plan.buffers.len();
         let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
         for l in &plan.weights {
@@ -493,6 +493,7 @@ impl Held {
         }
         let mut bound = Vec::with_capacity(count);
         let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut replaced = false;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
             let is_table = plan.table.is_some_and(|s| s.buffer as usize == b);
@@ -500,7 +501,7 @@ impl Held {
                 self.bind_weights(zone, bytes, &weights[b], &mut alloc)?
             } else if !kept[b].is_empty() {
                 let entries = kept_spans(&mut kept[b], bytes);
-                self.bind_kept(zone, bytes, &entries, &mut alloc)?
+                self.bind_kept(zone, bytes, &entries, &mut alloc, &mut replaced)?
             } else if is_table {
                 self.bind_table(zone, bytes, &mut alloc)?
             } else {
@@ -517,7 +518,7 @@ impl Held {
         for p in self.kept.values() {
             self.kept_spans.insert((p.buffer, p.offset), p.bytes);
         }
-        Ok(())
+        Ok(replaced)
     }
 
     /// Reuses a zone's `slot`-th scratch buffer, growing in place.
@@ -660,13 +661,14 @@ impl Held {
         Ok(at)
     }
 
-    /// Reuses a matching kept arena, else allocates a fresh one.
+    /// Reuses a matching kept arena, else copies live bytes.
     fn bind_kept(
         &mut self,
         zone: u32,
         plan_bytes: usize,
         entries: &[(u32, usize, usize)],
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
+        replaced: &mut bool,
     ) -> Result<usize, Error> {
         let need = plan_bytes.max(LEAST);
         if let Some(first) = self.kept.get(&entries[0].0).copied() {
@@ -685,15 +687,45 @@ impl Held {
                 }
             }
         }
-        let at = self.all.len();
-        self.all.push(alloc(zone, need, Holds::Kept)?);
+        let mut buf = alloc(zone, need, Holds::Kept)?;
         for &(index, offset, bytes) in entries {
-            let place = Place {
-                buffer: at,
-                offset,
-                bytes,
-            };
-            self.kept.insert(index, place);
+            if let Some(old) = self.kept.get(&index).copied() {
+                let len = old.bytes.min(bytes);
+                copy_span(&self.all[old.buffer], old.offset, &mut buf, offset, len)?;
+            }
+        }
+        // Replace dedicated mapped buffers in place to avoid peak spikes.
+        let reuse = (entries.len() == 1)
+            .then(|| self.kept.get(&entries[0].0).copied())
+            .flatten();
+        let at = match reuse.filter(|old| {
+            self.all[old.buffer].backing().mapped().is_some()
+                && self
+                    .kept
+                    .values()
+                    .filter(|p| p.buffer == old.buffer)
+                    .count()
+                    == 1
+        }) {
+            Some(old) => {
+                self.all[old.buffer] = buf;
+                *replaced = true;
+                old.buffer
+            }
+            None => {
+                self.all.push(buf);
+                self.all.len() - 1
+            }
+        };
+        for &(index, offset, bytes) in entries {
+            self.kept.insert(
+                index,
+                Place {
+                    buffer: at,
+                    offset,
+                    bytes,
+                },
+            );
         }
         Ok(at)
     }

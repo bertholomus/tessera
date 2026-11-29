@@ -11,7 +11,7 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub use own::sliding_ring;
+pub use own::{kept_row_widths, sliding_ring};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
@@ -120,6 +120,8 @@ pub struct Tree<'a> {
     pub kept: &'static dyn Layout,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
+    /// Current physical paged KV rows when growing dynamically.
+    pub kept_alloc_rows: Option<usize>,
     /// Split `(kv_vram_rows, index_vram_rows)` for sparse MLA models.
     pub index_rows: Option<(usize, usize)>,
     /// Operand precision for matrix-unit kernels.
@@ -383,6 +385,7 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_rows: None,
+            kept_alloc_rows: None,
             index_rows: None,
             compute: Compute::default(),
             computes: Vec::new(),

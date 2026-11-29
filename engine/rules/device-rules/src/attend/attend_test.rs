@@ -4,6 +4,7 @@ use tessera_graph::{
     Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::kept;
 use tessera_lower::{Device, Pins, Tree, Wants};
 
 fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
@@ -409,9 +410,37 @@ fn indexer_knobs() {
 }
 
 #[test]
+fn mla64_wins() {
+    let g = ring_graph(64, 1, MLA_WIDTH as u64, true);
+    let dev = Device::default().pinned(Pins::default().kept(F32_FORM));
+    let tree = ring_tree(&g, &dev, 4);
+    let d16 = check_mla(&tree, tree.outputs[0].0).unwrap().unwrap();
+    let d64 = check_mla64(&tree, tree.outputs[0].0).unwrap().unwrap();
+    assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
+    assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
+    let mut plat = tessera_lower::Platform::host(tessera_lower::Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        group_threads: 1024,
+        compiler: true,
+        ..tessera_lower::Limits::assumed()
+    });
+    plat.name = "NVIDIA GB10".into();
+    plat.backend = "cuda".into();
+    plat.arch = "sm_121".into();
+    plat.units = 48;
+    plat.bandwidth = 273e9;
+    assert!(!d64[0].kernel.needs().fits(&plat));
+    plat.limits.dynamic_group_bytes = 99 * 1024;
+    assert!(d64[0].kernel.needs().fits(&plat));
+    let gpu = Device::default().on(plat);
+    assert!(gpu.seconds(&*d64[0].kernel, d64[0].len) < gpu.seconds(&*d16[0].kernel, d16[0].len));
+}
+
+#[test]
 fn kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let flat = tessera_device::flatten("mla.cu", KERNEL, &|_| None, &options).unwrap();
+    let flat = tessera_device::flatten("mla.cu", KERNEL, &load_common, &options).unwrap();
     for entry in [
         "GQA_DEF(tessera_gqa_attend_fp8,",
         "GQA_DEF(tessera_gqa_attend_bf16,",
@@ -425,5 +454,49 @@ fn kernel_flattens() {
         "tessera_indexer_f32",
     ] {
         assert!(flat.text.contains(entry), "missing {entry}");
+    }
+    let flat64 = tessera_device::flatten("mla64.cu", KERNEL64, &load_common, &options).unwrap();
+    for entry in [
+        "MLA64_DEF(tessera_mla_attend_64_fp8,",
+        "MLA64_DEF(tessera_mla_attend_64_bf16,",
+        "MLA64_DEF(tessera_mla_attend_64_f32,",
+    ] {
+        assert!(flat64.text.contains(entry), "missing {entry}");
+    }
+    let flat_st =
+        tessera_device::flatten("stage.cu", stage::STAGE_KERNEL, &load_common, &options).unwrap();
+    assert!(flat_st.text.contains("tessera_mla_stage("));
+}
+
+#[test]
+fn attend_bf16_io_defines() {
+    for (mla, heads, kv_heads, width) in [
+        (true, 32, 1, MLA_WIDTH as u64),
+        (false, 16, 4, GQA_WIDTH as u64),
+    ] {
+        let mut g = ring_graph(heads, kv_heads, width, mla);
+        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+        g.nodes[0].ty.dtype = DType::Bf16;
+        let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(BF16_FORM));
+        let tree = ring_tree(&g, &dev, 1);
+        let drafts = if mla {
+            check_mla(&tree, tree.outputs[0].0).unwrap().unwrap()
+        } else {
+            check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap()
+        };
+        assert_eq!(drafts.len(), 2);
+        let Source::Fixed { text: a_txt, .. } = drafts[0].kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let Source::Fixed { text: r_txt, .. } = drafts[1].kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let cuda_a = a_txt[tessera_lower::Backend::Cuda];
+        let cuda_r = r_txt[tessera_lower::Backend::Cuda];
+        assert!(drafts[0].kernel.accepts(0, BF16_FORM));
+        assert!(drafts[0].kernel.accepts(5, BF16_FORM));
+        assert!(cuda_a.contains("#define X_BF16 1"));
+        assert!(!cuda_a.contains("#define Y_BF16 1"));
+        assert!(cuda_r.contains("#define Y_BF16 1"));
     }
 }
