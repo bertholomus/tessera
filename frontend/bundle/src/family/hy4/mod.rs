@@ -3,9 +3,10 @@
 #[cfg(test)]
 mod hy4_test;
 
-use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
+use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
+use crate::repack::{self, Repack, Streamed as RepackedStream};
 use crate::{DecoderVision, Loaded, LoadedVision, Weights, pull_raw};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -68,24 +69,75 @@ fn has_vision(ask: &Ask) -> bool {
     vision_offer(ask.dir, ask.manifest).is_some()
 }
 
+pub(crate) fn mxfp8_target() -> Option<Repack> {
+    let mut t = Repack::mxfp8()?;
+    t.align = [16, 1024];
+    Some(t)
+}
+
+pub(crate) fn mxfp8_linear_match(
+    path: &[tessera_engine::PathSeg],
+    skip_first: &[&str],
+    extra_last: &[&str],
+) -> bool {
+    use tessera_engine::PathSeg;
+    let (Some(PathSeg::Field(first)), Some(PathSeg::Field(last))) = (path.first(), path.last())
+    else {
+        return false;
+    };
+    if skip_first.contains(&first.as_str()) {
+        return false;
+    }
+    matches!(
+        last.as_str(),
+        "q_a" | "q_b" | "kv_a" | "linear_gate" | "o" | "gate" | "up" | "down"
+    ) || extra_last.contains(&last.as_str())
+}
+
+fn select_mxfp8(path: &[tessera_engine::PathSeg]) -> bool {
+    mxfp8_linear_match(
+        path,
+        &["embed", "head", "engrams", "hc_head"],
+        &["routed_down", "q_proj"],
+    )
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     if is_step && has_vision(ask) {
         cfg.multimodal = true;
     }
-    open_streamed(
-        ask,
-        is_step,
-        cfg,
-        |c| &mut c.stack,
-        rules,
-        [
-            program::<PlainLatent>,
-            stepper::<PlainLatent>,
-            program::<RotatedLatent>,
-            stepper::<RotatedLatent>,
-        ],
-    )
+    let offer = crate::offer(ask.dir, ask.manifest)?;
+    let rotated = crate::family::mla::has_rotated_experts(&offer.slices());
+    let mut rule_list = rules(&cfg, rotated);
+    let layers = cfg.stack.layers;
+    if is_step {
+        cfg.stack.steps = ask.steps;
+        cfg.stack.taps = ask.taps.to_vec();
+        rule_list.extend(ask.user.iter().cloned());
+    }
+    let traces = [
+        program::<PlainLatent>,
+        stepper::<PlainLatent>,
+        program::<RotatedLatent>,
+        stepper::<RotatedLatent>,
+    ];
+    let graph = traces[usize::from(rotated) * 2 + usize::from(is_step)](&cfg);
+    let pins = repack::pins(
+        &graph,
+        offer.as_ref(),
+        layers,
+        &[&rule_list],
+        mxfp8_target(),
+        select_mxfp8,
+    )?;
+    let stream = RepackedStream {
+        graph: graph.clone(),
+        offer,
+        rules: rule_list,
+        pins: pins.clone(),
+    };
+    Ok((graph, Weights::Streamed(Box::new(stream)), pins))
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {

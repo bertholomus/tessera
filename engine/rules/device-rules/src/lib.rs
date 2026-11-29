@@ -8,6 +8,7 @@ mod packed;
 mod topk;
 #[cfg(test)]
 mod topk_test;
+mod trellis_grouped;
 
 pub use packed::{packed_cuda_source, packed_rocm_source};
 

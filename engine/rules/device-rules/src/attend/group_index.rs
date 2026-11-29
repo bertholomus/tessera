@@ -189,14 +189,16 @@ fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
     } else {
         k.max_groups.div_ceil(128)
     };
-    let bytes = (k.rows * k.max_groups * k.dim * if k.g_bf16 { 2 } else { 4 }) as f64;
+    let batches = k.rows.div_ceil(SCORE_BATCH).max(1);
+    let k_bytes = (batches * k.max_groups * k.dim * if k.g_bf16 { 2 } else { 4 }) as f64;
+    let q_bytes = (k.rows * k.heads * k.dim * if k.q_bf16 { 2 } else { 4 }) as f64;
     Some(Load {
         threads: bx.max(1) * k.rows.max(1) * 128,
         group: 128,
-        trips: 8.0,
-        reads: vec![bytes],
+        trips: if k.tc { 1.0 } else { 4.0 },
+        reads: vec![k_bytes, q_bytes],
         written: (k.rows * k.cand_topk * 4) as f64,
-        flight: 1024.0,
+        flight: 64.0,
         ..Load::default()
     })
 }

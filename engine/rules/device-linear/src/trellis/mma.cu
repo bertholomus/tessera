@@ -289,18 +289,23 @@ struct ptr_run {
     }
 };
 
-// Fast specialized PMCGX K3 rotated picked expert matmul.
-extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void ptr_k3_pmcgx_t(
-    const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
-    u32 first, u32 bits, u32 book, u32 turned, u32 post) {
-    (void)bits;
-    (void)book;
-    (void)turned;
-    __shared__ ptr_smem sm;
-    ptr_body<3u, trellis::BOOK_PMCGX, true>(x, w, ids, su, sv, extra, out, rows, n, k, count,
-                                            repeat, first, post, sm);
-}
+// Fast specialized PMCGX K3/K4 rotated picked expert matmuls.
+#define PTR_PMCGX_T(NAME, BITS)                                                                    \
+    extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void NAME(                     \
+        const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,      \
+        const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,           \
+        u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 post) {                         \
+        (void)bits;                                                                                \
+        (void)book;                                                                                \
+        (void)turned;                                                                              \
+        __shared__ ptr_smem sm;                                                                    \
+        ptr_body<BITS, trellis::BOOK_PMCGX, true>(x, w, ids, su, sv, extra, out, rows, n, k,       \
+                                                  count, repeat, first, post, sm);                 \
+    }
+
+PTR_PMCGX_T(ptr_k3_pmcgx_t, 3u)
+PTR_PMCGX_T(ptr_k4_pmcgx_t, 4u)
+#undef PTR_PMCGX_T
 
 // Generic picked trellis expert matmul (K2/K3/K4, MCG/MUL1/PMCGX).
 extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(

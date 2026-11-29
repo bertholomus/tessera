@@ -99,7 +99,7 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
 // Streaming chunk-tiled MXFP8 or 2-row INT4_G32 decode GEMV.
 template <bool INT4>
 __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, trellis::y_t* out,
-                                            u32 n, u32 k) {
+                                            u32 n, u32 k, u32 mode, float a, float b) {
     __shared__ __align__(16) u32 x_h[512];
     __shared__ __align__(16) u32 sm_buf[TM_WARPS][INT4 ? 296 : 268];
     u32 warp = threadIdx.x >> 5;
@@ -180,25 +180,27 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
     if (live) {
         float s0 = fg_warp_sum(acc0);
         if constexpr (!INT4) {
-            if (lane == 0u) trellis::store_y(out, row0, s0);
+            if (lane == 0u) trellis::store_y(out, row0, fg_gemv_act(s0, mode, a, b));
         } else {
             float s1 = fg_warp_sum(acc1);
             if (lane == 0u) {
-                trellis::store_y(out, row0, s0);
-                trellis::store_y(out, row0 + 1u, s1);
+                trellis::store_y(out, row0, fg_gemv_act(s0, mode, a, b));
+                trellis::store_y(out, row0 + 1u, fg_gemv_act(s1, mode, a, b));
             }
         }
     }
 }
 
 extern "C" __global__ __launch_bounds__(256, GEMV_MXFP8_BLK) void tessera_gemv_mxfp8(
-    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k) {
-    fg_gemv_blk<false>(x, w, out, n, k);
+    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    fg_gemv_blk<false>(x, w, out, n, k, mode, a, b);
 }
 
 extern "C" __global__ __launch_bounds__(256, GEMV_INT4_BLK) void tessera_gemv_int4(
-    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k) {
-    fg_gemv_blk<true>(x, w, out, n, k);
+    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    fg_gemv_blk<true>(x, w, out, n, k, mode, a, b);
 }
 
 #endif

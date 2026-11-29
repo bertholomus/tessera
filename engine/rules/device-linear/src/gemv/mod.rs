@@ -237,7 +237,8 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
 }
 
 fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
-    let act = matches!(k.kind, GemvKind::Bf16 | GemvKind::Bf16Narrow).then_some((k.mode, k.a, k.b));
+    let act = (!k.rocm || matches!(k.kind, GemvKind::Bf16 | GemvKind::Bf16Narrow))
+        .then_some((k.mode, k.a, k.b));
     gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step)
 }
 
@@ -247,7 +248,7 @@ fn cuda_kind(
     mat: T,
     n: usize,
     k: usize,
-    mode: u32,
+    _mode: u32,
 ) -> Option<Result<(GemvKind, bool), String>> {
     let node = tree.node(mat);
     let (x, w) = (node.args[0], node.args[1]);
@@ -282,15 +283,14 @@ fn cuda_kind(
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" if mode == 0 && k.is_multiple_of(1024) => GemvKind::Mxfp8,
-        "mxfp8" if mode != 0 => return None,
+        "mxfp8" if k.is_multiple_of(1024) => GemvKind::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 1024 for mxfp8"))),
-        "int4_g32" if mode == 0 && k.is_multiple_of(1024) && n.is_multiple_of(2) => GemvKind::Int4,
-        "int4_g32" if mode != 0 => return None,
+        "int4_g32" if k.is_multiple_of(1024) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if !k.is_multiple_of(1024) => {
             return Some(Err(format!("k={k} is not a multiple of 1024 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
+        "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
                 "weight form {other} (supports bf16, mxfp8, int4_g32)"

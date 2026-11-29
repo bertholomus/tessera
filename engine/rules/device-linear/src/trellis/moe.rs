@@ -37,8 +37,12 @@ fn rocm_entry(k: &PickedTrellis) -> &'static str {
 }
 
 fn entry_name(k: &PickedTrellis) -> &'static str {
-    if k.site.turned && k.bits == 3 && k.book == 2 {
-        "ptr_k3_pmcgx_t"
+    if k.site.turned && k.book == 2 {
+        match k.bits {
+            3 => "ptr_k3_pmcgx_t",
+            4 => "ptr_k4_pmcgx_t",
+            _ => "ptr_gen",
+        }
     } else {
         "ptr_gen"
     }
@@ -50,7 +54,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
     if let Some(c) = k.chunk {
         defs.push(("PTR_CHUNK", c as usize));
     }
-    if entry == "ptr_k3_pmcgx_t" {
+    if entry != "ptr_gen" {
         if let Some(mb) = k.min_blocks {
             defs.push(("PTR_K3_MIN_BLOCKS", mb as usize));
         }

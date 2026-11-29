@@ -103,6 +103,10 @@ impl Stream for Streamed {
             take,
         )
     }
+
+    fn i64s(&self, name: &str) -> Result<Vec<i64>, Failure> {
+        Ok(self.offer.i64s(name)?)
+    }
 }
 
 /// Streams weights from `offer`, repacking any weight whose pin differs.

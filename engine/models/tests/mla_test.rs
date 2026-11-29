@@ -92,3 +92,15 @@ fn indexer_rotates_prefix() {
         "expected RoPE indexer to pick pos 5, got logit {pos5_tok1}"
     );
 }
+
+#[test]
+fn dfly_shards() {
+    use tessera_graph::{Parts, verify};
+    use tessera_models::hy4::dfly::{DflyConfig, shard, stepper};
+    let c = DflyConfig::small();
+    let g = stepper(&c);
+    verify(&g).expect("dfly stepper verifies");
+    let parts = Parts::even(2);
+    let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly shards tp=2");
+    verify(&sharded.graph).expect("sharded dfly verifies");
+}
