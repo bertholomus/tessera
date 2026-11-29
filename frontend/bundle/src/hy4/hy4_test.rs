@@ -140,8 +140,6 @@ fn small_engram_slices() -> Vec<tessera_checkpoint::Slice> {
             format!("{m1}.shared_experts.{p}_proj.weight"),
             shs.clone(),
         ));
-        out.push(s(format!("{m1}.shared_experts.{p}_proj.suh"), vec![shs[1]]));
-        out.push(s(format!("{m1}.shared_experts.{p}_proj.svh"), vec![shs[0]]));
     }
     out
 }
