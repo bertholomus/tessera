@@ -434,6 +434,29 @@ kernel void am_dec_reduce(
     out[ulong(list) * width + tid] = sum * inv;
 }
 
+// Returns the longest key limit, sets the shortest nonzero one.
+static inline uint am_live_span(threadgroup const uint *to_s, uint n, thread uint &min_live) {
+    uint last = 0u;
+    min_live = 0xFFFFFFFFu;
+    for (uint i = 0u; i < n; i++) {
+        uint lim = to_s[i];
+        last = max(last, lim);
+        if (lim > 0u) min_live = min(min_live, lim);
+    }
+    if (min_live == 0xFFFFFFFFu) min_live = 0u;
+    return last;
+}
+
+template <uint DTILES>
+static inline void am_store_o(
+    device float *row_out, uint cbase, thread simdgroup_float8x8 o_acc[DTILES], float inv) {
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        row_out[cbase + j * 8u] = o_acc[j].thread_elements()[0] * inv;
+        row_out[cbase + j * 8u + 1u] = o_acc[j].thread_elements()[1] * inv;
+    }
+}
+
 // Runs one [k_start, k_end) MMA attention pass over BQ=16 queries.
 template <uint D, uint FMT, uint DTILES>
 static inline void am_mma_kv_loop(
@@ -470,6 +493,10 @@ static inline void am_mma_kv_loop(
     uint kr = tid >> 3u;
     uint kt = tid & 7u;
     uint col0 = dg * (D / 4u);
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        o_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
     for (uint k0 = k_start; k0 < k_end; k0 += AM_BK) {
         uint k_pos = k0 + kr;
@@ -641,21 +668,9 @@ static inline void am_pf_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint last = 0u;
-        uint min_live = 0xFFFFFFFFu;
-        for (uint r = 0u; r < AM_BQ; r++) {
-            uint lim = to_s[r];
-            last = max(last, lim);
-            if (lim > 0u) min_live = min(min_live, lim);
-        }
-        if (min_live == 0xFFFFFFFFu) min_live = 0u;
-
+        uint min_live;
+        uint last = am_live_span(to_s, AM_BQ, min_live);
         simdgroup_float8x8 o_acc[DTILES];
-        #pragma unroll
-        for (uint j = 0u; j < DTILES; j++) {
-            o_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-
         am_mma_kv_loop<D, FMT, DTILES>(
             k_buf, v_buf, page_table, slot, kvh, kv_heads, 0u, last, min_live,
             kept_mode, kept_param, page_shift, page_mask, tid, simd, lane, qg, dg, tile_row,
@@ -665,55 +680,55 @@ static inline void am_pf_body(
         if (to_s[r] > 0u) {
             float inv = (l_s[r] > 0.0f) ? (1.0f / l_s[r]) : 0.0f;
             device float *row_out = out + (ulong(q0 + r) * heads + head) * D;
-            uint cbase = dg * (D / 4u) + tile_col;
-            #pragma unroll
-            for (uint j = 0u; j < DTILES; j++) {
-                row_out[cbase + j * 8u] = o_acc[j].thread_elements()[0] * inv;
-                row_out[cbase + j * 8u + 1u] = o_acc[j].thread_elements()[1] * inv;
-            }
+            am_store_o<DTILES>(row_out, dg * (D / 4u) + tile_col, o_acc, inv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
+#define AM_DEC_ARGS                                                                          \
+    device const float *q [[buffer(0)]],                                                     \
+    device const uchar *k_buf [[buffer(1)]],                                                 \
+    device const uchar *v_buf [[buffer(2)]],                                                 \
+    device const uint *slots [[buffer(3)]],                                                  \
+    device const uint *positions [[buffer(4)]],                                              \
+    device const uint *page_table [[buffer(5)]],                                             \
+    device float *out [[buffer(6)]],                                                         \
+    constant float &scale [[buffer(7)]],                                                     \
+    constant uint &rows [[buffer(8)]],                                                       \
+    constant uint &keys [[buffer(9)]],                                                       \
+    constant uint &heads [[buffer(10)]],                                                     \
+    constant uint &kv_heads [[buffer(11)]],                                                  \
+    constant uint &splits [[buffer(12)]],                                                    \
+    constant uint &kept_mode [[buffer(13)]],                                                 \
+    constant uint &kept_param [[buffer(14)]],                                                \
+    constant uint &page_shift [[buffer(15)]],                                                \
+    constant uint &page_mask [[buffer(16)]],                                                 \
+    constant uint &seqs [[buffer(17)]],                                                      \
+    uint3 tg [[threadgroup_position_in_grid]],                                               \
+    uint tid [[thread_index_in_threadgroup]]
+
+#define AM_MMA_SCRATCH(D)                                                                    \
+    threadgroup half qs[AM_BQ * (D + 8u)];                                                   \
+    threadgroup half kvs[AM_BK * (D + 8u)];                                                  \
+    threadgroup float ss[AM_BQ * 36u];                                                       \
+    threadgroup half ps[AM_BQ * 36u];                                                        \
+    threadgroup float alpha_s[AM_BQ];                                                        \
+    threadgroup float m_s[AM_BQ];                                                            \
+    threadgroup float l_s[AM_BQ];                                                            \
+    threadgroup uint to_s[AM_BQ];
+
 // Batched-query shared-KV split-K MMA decode for D=256, GQA=6.
 template <uint FMT>
-static inline void am_dec_multi_256_g6(
-    device const float *q,
-    device const uchar *k_buf,
-    device const uchar *v_buf,
-    device const uint *slots,
-    device const uint *positions,
-    device const uint *page_table,
-    device float *out,
-    float scale,
-    uint rows,
-    uint keys,
-    uint heads,
-    uint kv_heads,
-    uint splits,
-    uint kept_mode,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    uint seqs,
-    uint tg_x,
-    uint tid,
-    threadgroup half *qs,
-    threadgroup half *kvs,
-    threadgroup float *ss,
-    threadgroup half *ps,
-    threadgroup float *alpha_s,
-    threadgroup float *m_s,
-    threadgroup float *l_s,
-    threadgroup uint *to_s,
-    threadgroup uint *sm_r,
-    threadgroup uint *sm_pos,
-    threadgroup uint &sm_cnt) {
+kernel void am_dec_m256(AM_DEC_ARGS) {
+    AM_MMA_SCRATCH(256u)
+    threadgroup uint sm_r[AM_BQ];
+    threadgroup uint sm_pos[AM_BQ];
+    threadgroup uint sm_cnt;
     constexpr uint STRIDE = 264u;
     uint q_blocks = (rows * 6u + AM_BQ - 1u) / AM_BQ;
-    uint sp = tg_x % splits;
-    uint rem = tg_x / splits;
+    uint sp = tg.x % splits;
+    uint rem = tg.x / splits;
     uint qb = rem % q_blocks;
     uint sk = rem / q_blocks;
     uint kvh = sk % kv_heads;
@@ -770,25 +785,13 @@ static inline void am_dec_multi_256_g6(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint max_lim = 0u;
-    uint min_live = 0xFFFFFFFFu;
-    for (uint i = 0u; i < chunk_q; i++) {
-        uint lim = to_s[i];
-        max_lim = max(max_lim, lim);
-        if (lim > 0u) min_live = min(min_live, lim);
-    }
-    if (min_live == 0xFFFFFFFFu) min_live = 0u;
-
+    uint min_live;
+    uint max_lim = am_live_span(to_s, chunk_q, min_live);
     uint k_chunk = (max_lim + splits - 1u) / splits;
     uint k_start = min(sp * k_chunk, max_lim);
     uint k_end = min(k_start + k_chunk, max_lim);
 
     simdgroup_float8x8 o_acc[8];
-    #pragma unroll
-    for (uint j = 0u; j < 8u; j++) {
-        o_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-
     am_mma_kv_loop<256u, FMT, 8u>(
         k_buf, v_buf, page_table, slot, kvh, kv_heads, k_start, k_end, min_live,
         kept_mode, kept_param, page_shift, page_mask, tid, simd, lane, qg, dg, tile_row,
@@ -802,49 +805,17 @@ static inline void am_dec_multi_256_g6(
         uint cbase = dg * 64u + tile_col;
         if (splits == 1u) {
             float inv = (l_s[r] > 0.0f) ? (1.0f / l_s[r]) : 0.0f;
-            device float *row_out = out + (ulong(row) * heads + qh_idx) * 256ull;
-            #pragma unroll
-            for (uint j = 0u; j < 8u; j++) {
-                row_out[cbase + j * 8u] = o_acc[j].thread_elements()[0] * inv;
-                row_out[cbase + j * 8u + 1u] = o_acc[j].thread_elements()[1] * inv;
-            }
+            am_store_o<8u>(out + (ulong(row) * heads + qh_idx) * 256ull, cbase, o_acc, inv);
         } else {
             ulong pbase = ((ulong(row) * heads + qh_idx) * splits + sp) * 258ull;
             if (dg == 0u && tile_col == 0u) {
                 out[pbase] = (l_s[r] > 0.0f) ? (m_s[r] * AM_LN2) : -INFINITY;
                 out[pbase + 1u] = l_s[r];
             }
-            device float *row_out = out + pbase + 2u;
-            #pragma unroll
-            for (uint j = 0u; j < 8u; j++) {
-                row_out[cbase + j * 8u] = o_acc[j].thread_elements()[0];
-                row_out[cbase + j * 8u + 1u] = o_acc[j].thread_elements()[1];
-            }
+            am_store_o<8u>(out + pbase + 2u, cbase, o_acc, 1.0f);
         }
     }
 }
-
-#define AM_DEC_ARGS                                                                          \
-    device const float *q [[buffer(0)]],                                                     \
-    device const uchar *k_buf [[buffer(1)]],                                                 \
-    device const uchar *v_buf [[buffer(2)]],                                                 \
-    device const uint *slots [[buffer(3)]],                                                  \
-    device const uint *positions [[buffer(4)]],                                              \
-    device const uint *page_table [[buffer(5)]],                                             \
-    device float *out [[buffer(6)]],                                                         \
-    constant float &scale [[buffer(7)]],                                                     \
-    constant uint &rows [[buffer(8)]],                                                       \
-    constant uint &keys [[buffer(9)]],                                                       \
-    constant uint &heads [[buffer(10)]],                                                     \
-    constant uint &kv_heads [[buffer(11)]],                                                  \
-    constant uint &splits [[buffer(12)]],                                                    \
-    constant uint &kept_mode [[buffer(13)]],                                                 \
-    constant uint &kept_param [[buffer(14)]],                                                \
-    constant uint &page_shift [[buffer(15)]],                                                \
-    constant uint &page_mask [[buffer(16)]],                                                 \
-    constant uint &seqs [[buffer(17)]],                                                      \
-    uint3 tg [[threadgroup_position_in_grid]],                                               \
-    uint tid [[thread_index_in_threadgroup]]
 
 #define AM_DEC_ENTRY(NAME, D, FMT)                                                           \
     kernel void NAME(AM_DEC_ARGS) {                                                          \
@@ -869,24 +840,8 @@ AM_DEC_DIM(64)
 AM_DEC_DIM(128)
 AM_DEC_DIM(256)
 
-#define AM_DEC_MULTI_ENTRY(NAME, FMT)                                                        \
-    kernel void NAME(AM_DEC_ARGS) {                                                          \
-        threadgroup half qs[AM_BQ * 264u];                                                   \
-        threadgroup half kvs[AM_BK * 264u];                                                  \
-        threadgroup float ss[AM_BQ * 36u];                                                   \
-        threadgroup half ps[AM_BQ * 36u];                                                    \
-        threadgroup float alpha_s[AM_BQ];                                                    \
-        threadgroup float m_s[AM_BQ];                                                        \
-        threadgroup float l_s[AM_BQ];                                                        \
-        threadgroup uint to_s[AM_BQ];                                                        \
-        threadgroup uint sm_r[AM_BQ];                                                        \
-        threadgroup uint sm_pos[AM_BQ];                                                      \
-        threadgroup uint sm_cnt;                                                             \
-        am_dec_multi_256_g6<FMT>(                                                            \
-            q, k_buf, v_buf, slots, positions, page_table, out, scale, rows, keys, heads,    \
-            kv_heads, splits, kept_mode, kept_param, page_shift, page_mask, seqs, tg.x, tid, \
-            qs, kvs, ss, ps, alpha_s, m_s, l_s, to_s, sm_r, sm_pos, sm_cnt);                 \
-    }
+#define AM_DEC_MULTI_ENTRY(NAME, FMT) \
+    template [[host_name(#NAME)]] kernel void am_dec_m256<FMT>(AM_DEC_ARGS);
 
 AM_DEC_MULTI_ENTRY(am_dec_m256_f32, AM_F32)
 AM_DEC_MULTI_ENTRY(am_dec_m256_bf16, AM_BF16)
@@ -897,14 +852,7 @@ AM_DEC_MULTI_ENTRY(am_dec_m256_fp8, AM_FP8)
     kernel void NAME(AM_DEC_ARGS) {                                                          \
         (void)splits;                                                                        \
         (void)seqs;                                                                          \
-        threadgroup half qs[AM_BQ * (D + 8u)];                                               \
-        threadgroup half kvs[AM_BK * (D + 8u)];                                              \
-        threadgroup float ss[AM_BQ * 36u];                                                   \
-        threadgroup half ps[AM_BQ * 36u];                                                    \
-        threadgroup float alpha_s[AM_BQ];                                                    \
-        threadgroup float m_s[AM_BQ];                                                        \
-        threadgroup float l_s[AM_BQ];                                                        \
-        threadgroup uint to_s[AM_BQ];                                                        \
+        AM_MMA_SCRATCH(D)                                                                    \
         am_pf_body<D, FMT>(                                                                  \
             q, k_buf, v_buf, slots, positions, page_table, out, scale, rows, keys, heads,    \
             kv_heads, kept_mode, kept_param, page_shift, page_mask, tg.x, tid, qs, kvs, ss,  \
