@@ -1,12 +1,12 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
-use tessera_graph::{Op, Order, Stage};
+use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_lower::sites::{Coded, Unscaled};
 use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree, knob,
+    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
 };
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
@@ -571,26 +571,11 @@ fn drafts(d: &Dense, knobs: &Knobs) -> Vec<Draft> {
 
 /// Matches `Hadamard(Matmul(Hadamard(Mul(x, suh)), w))` without trailing `svh`.
 fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let turn = Term::Stage(Stage::Hadamard {
-        block: BLOCK as u32,
-    });
-    let mul = Term::Stage(Stage::Mul);
-    let node = tree.node(at);
-    if node.term != turn {
+    let Unscaled { x, w, suh, block } = tree.site::<Unscaled>(at)?;
+    if block != BLOCK as u32 {
         return None;
     }
-    let &[product] = node.args.as_slice() else {
-        return None;
-    };
-    let &[turned, w] = tree.inner(product, &Term::Op(Op::Matmul))? else {
-        return None;
-    };
-    let &[scaled] = tree.inner(turned, &turn)? else {
-        return None;
-    };
-    let &[x, suh] = tree.inner(scaled, &mul)? else {
-        return None;
-    };
+    let node = tree.node(at);
     let form = tree.node(w).form;
     if !form.name().starts_with("trellis") {
         return None;
