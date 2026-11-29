@@ -129,10 +129,10 @@ impl PleConfig {
 
     fn misfit(&self) -> Option<String> {
         if self.tables.is_empty() {
-            return Some("no PLE tables configured".into());
+            return Some("PLE requires at least one table".into());
         }
         if self.row_dim == 0 {
-            return Some("PLE row_dim must be non-zero".into());
+            return Some("PLE row_dim must be positive".into());
         }
         for t in &self.tables {
             if let Some(why) = t.misfit(self.row_dim) {
