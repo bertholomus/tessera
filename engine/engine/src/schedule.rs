@@ -453,7 +453,7 @@ impl<'a> Batch<'a> {
         let request = &self.waiting.front()?.0;
         // A read feeds its first read row at least.
         let fed = request.reads.first().map(|r| r.row as usize);
-        let limit = if self.engine.stateful() {
+        let limit = if self.engine.stateful() || request.visual.is_some() {
             0
         } else {
             fed.unwrap_or(request.tokens.len() - 1)
@@ -475,6 +475,7 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
+            let has_vis = front.request.visual.is_some();
             if let Some(need) = self
                 .kept
                 .as_ref()
@@ -482,7 +483,7 @@ impl<'a> Batch<'a> {
             {
                 let _ = self.grow_kv_pool(need);
             }
-            let limit = match self.engine.stateful() {
+            let limit = match self.engine.stateful() || has_vis {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
             };
@@ -499,6 +500,8 @@ impl<'a> Batch<'a> {
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
+            self.engine
+                .set_slot_visual(slot, seq.request.visual.clone());
             self.active.push(seq);
         }
         if self.closed {
@@ -521,6 +524,8 @@ impl<'a> Batch<'a> {
                 edits: Vec::new(),
                 sampler,
             };
+            self.engine
+                .set_slot_visual(slot, seq.request.visual.clone());
             if skip > 0 {
                 (seq.sink)(Event::Kept(skip));
             }
@@ -642,6 +647,7 @@ impl<'a> Batch<'a> {
         let mut all = std::mem::take(&mut seq.history);
         let kept_tokens = all.clone();
         all.extend(seq.pending.drain(..));
+        self.engine.set_slot_visual(seq.slot, None);
         self.engine
             .spill_kv(self.kept.as_ref(), seq.slot, &kept_tokens, true);
         match &mut self.kept {

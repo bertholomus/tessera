@@ -156,6 +156,7 @@ pub(super) fn front(
         stop: target.stop,
         steer,
         sampling: true,
+        vision: None,
     })
 }
 
