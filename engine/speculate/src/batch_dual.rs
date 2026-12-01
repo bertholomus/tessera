@@ -1,5 +1,6 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
+use crate::batch_spec::mode::Mode;
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
@@ -76,15 +77,12 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.core.kept else {
+        let max = self.max_pool_pages();
+        let percent = self.core.pool[0];
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
+        let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = (cur * 2).max(min_pages).min(max);
         let got = self.core.target.resize_kv_pool(target)?;
         if self.drafter.lanes().is_some()
             && let Err(e) = self.drafter.resize_kv_pool(got)
@@ -107,11 +105,14 @@ impl<'a> BatchMtp<'a> {
         {
             return;
         }
-        let Some(kept) = &self.core.kept else {
-            return;
-        };
         let min = self.core.target.min_pool_pages();
-        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+        let keep = self.core.pool[1];
+        if !self
+            .core
+            .kept
+            .as_ref()
+            .is_some_and(|k| k.oversized(min, keep))
+        {
             return;
         }
         if self.core.target.resize_kv_pool(min).is_ok() {
@@ -137,7 +138,7 @@ impl<'a> BatchMtp<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = (cur * 2).max(cur + extra).min(max);
+                    let target = self.core.grown(cur).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
