@@ -16,6 +16,9 @@ use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
 mod runtime;
+mod warm;
+
+use warm::Visit;
 
 crate::metric_registry!(REQUESTS = "requests");
 crate::metric!(WAITING in REQUESTS = Gauge "tessera:requests_waiting", "Answers waiting for a slot.");
@@ -305,33 +308,46 @@ impl Engine {
 
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        self.warm_with(rows, prefill, context, &mut |run, plan| {
+            Ok(run.replan(plan)?)
+        })
+    }
+
+    /// Lowers the plans a warm takes up for `visit`.
+    fn warm_with(
+        &mut self,
+        rows: usize,
+        prefill: bool,
+        context: usize,
+        visit: &mut Visit<'_>,
+    ) -> Result<(), Error> {
         let (sample, picks) =
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
-        self.replan_for(&sample, &picks, wants, false)?;
+        self.replan_for(&sample, &picks, wants, false, visit)?;
         if !prefill {
             let logits_wants = match self.taps.is_some() {
                 true => Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]),
                 false => Wants::role(&self.graph, self.full, Role::Logits),
             };
-            self.replan_for(&sample, &picks, logits_wants, false)?;
+            self.replan_for(&sample, &picks, logits_wants, false, visit)?;
             if self.taps.is_some() && rows > 1 {
                 let peek = self.stateful;
                 if peek {
-                    self.replan_for(&sample, &picks, wants, true)?;
-                    self.replan_for(&sample, &picks, logits_wants, true)?;
+                    self.replan_for(&sample, &picks, wants, true, visit)?;
+                    self.replan_for(&sample, &picks, logits_wants, true, visit)?;
                 }
                 if self.slots > 1 && rows <= 8 {
                     let (solo, solo_picks) =
                         crate::probe::sample_at(rows, false, 1, self.context, context);
-                    self.replan_for(&solo, &solo_picks, wants, peek)?;
-                    self.replan_for(&solo, &solo_picks, logits_wants, peek)?;
+                    self.replan_for(&solo, &solo_picks, wants, peek, visit)?;
+                    self.replan_for(&solo, &solo_picks, logits_wants, peek, visit)?;
                 }
                 if self.slots > 4 && rows >= 4 && rows.is_multiple_of(4) {
                     let (quad, quad_picks) =
                         crate::probe::sample_at(rows, false, 4, self.context, context);
-                    self.replan_for(&quad, &quad_picks, wants, peek)?;
-                    self.replan_for(&quad, &quad_picks, logits_wants, peek)?;
+                    self.replan_for(&quad, &quad_picks, wants, peek, visit)?;
+                    self.replan_for(&quad, &quad_picks, logits_wants, peek, visit)?;
                 }
             }
         }
@@ -341,7 +357,7 @@ impl Engine {
             let key = self.head_pref_key(&sample, &picks, headless, wants);
             self.head_pref.insert(key, pref);
             if !pref {
-                self.replan_for(&sample, &[], headless, false)?;
+                self.replan_for(&sample, &[], headless, false, visit)?;
             }
         }
         Ok(())
@@ -353,6 +369,7 @@ impl Engine {
         picks: &[u32],
         wants: Wants,
         peek: bool,
+        visit: &mut Visit<'_>,
     ) -> Result<(), Error> {
         let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
         let peek = self.stateful && peek;
@@ -370,8 +387,7 @@ impl Engine {
         let (plan, _) = self
             .plans
             .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
-        self.runner.replan(plan)?;
-        Ok(())
+        visit(&mut *self.runner, plan)
     }
 }
 
@@ -490,15 +506,11 @@ impl<'a> Batch<'a> {
     }
 
     fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.kept else {
+        let (max, percent) = (self.engine.max_pool_pages(), self.grow_percent());
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
+        let Some((cur, target)) = self.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.engine.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = self.grown(cur).max(min_pages).min(max);
         let got = self.engine.resize_kv_pool(target)?;
         if let Some(kept) = &mut self.kept {
             kept.expand(got);
@@ -514,12 +526,9 @@ impl<'a> Batch<'a> {
         {
             return;
         }
-        let keep = self.engine.knob("kv", "keep_percent", 0).unwrap_or(200);
-        let Some(kept) = &self.kept else {
-            return;
-        };
+        let keep = self.engine.keep_percent();
         let min = self.engine.min_pool_pages();
-        if min == 0 || kept.pool_pages() * 100 <= min * keep || !kept.is_idle() {
+        if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return;
         }
         if self.engine.resize_kv_pool(min).is_ok()
@@ -735,7 +744,7 @@ impl<'a> Batch<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = self.grown(cur).max(cur + extra).min(max);
+                    let target = (cur * self.grow_percent() / 100).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
