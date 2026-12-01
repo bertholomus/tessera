@@ -362,7 +362,7 @@ fn sliding_context_cap() {
 
 #[test]
 fn melded_offer_and_rules() {
-    let dir = std::env::temp_dir().join(format!("tessera-melded-test-{}", std::process::id()));
+    let dir = tessera_testkit::scratch(&format!("melded-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dflash2-melded.safetensors");
     let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
