@@ -30,6 +30,35 @@ static inline bfloat4 sd_to_bf16(float4 v) {
     return bfloat4(select(clamped, v, nonfin));
 }
 
+static inline float4 sd_fp8_f4(uchar4 raw) {
+    uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
+    uint2 s = (u & 0x00800080u) << 8u;
+    uint2 m = u & 0x007F007Fu;
+    half4 norm = as_type<half4>(s | ((m << 7u) + 0x20002000u));
+    half4 sub = as_type<half4>(s | 0x40004000u | m) - as_type<half4>(s | 0x40004000u);
+    float4 val = float4(select(norm, sub, abs(norm) < half4(0.015625h)));
+    bool4 is_nan = (raw & uchar4(0x7Fu)) == uchar4(0x7Fu);
+    return select(val, float4(NAN), is_nan);
+}
+
+static inline uint sd_kept_row(
+    uint slot,
+    uint pos,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    device const uint *page_table) {
+    if (kept_mode == 0u) {
+        return slot * kept_param + pos;
+    }
+    if (kept_mode == 2u) {
+        return slot * kept_param + (pos % kept_param);
+    }
+    uint pg = page_table[slot * kept_param + (pos >> page_shift)];
+    return (pg << page_shift) | (pos & page_mask);
+}
+
 static inline float4 sd_load_kv4(device const void *src, ulong elem_off, uint kv_bf16) {
     if (kv_bf16 != 0u) {
         return float4(*(device const bfloat4 *)((device const bfloat *)src + elem_off));
@@ -82,13 +111,21 @@ static inline float sd_load_v_scalar(
     uint slot,
     uint kvh,
     uint kv_heads,
-    uint kept,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    device const uint *page_table,
     uint key,
     uint col,
-    uint kv_bf16) {
-    uint pos = key % kept;
-    ulong elem_off = ((ulong(slot) * kept + pos) * kv_heads + kvh) * SD_D + col;
-    if (kv_bf16 != 0u) {
+    uint kv_fmt) {
+    uint kv_row = sd_kept_row(slot, key, kept_mode, kept_param, page_shift, page_mask, page_table);
+    ulong elem_off = (ulong(kv_row) * kv_heads + kvh) * SD_D + col;
+    if (kv_fmt == 2u) {
+        uchar raw = ((device const uchar *)src)[elem_off];
+        return sd_fp8_f4(uchar4(raw)).x;
+    }
+    if (kv_fmt == 1u) {
         return float(((device const bfloat *)src)[elem_off]);
     }
     return ((device const float *)src)[elem_off];
@@ -195,27 +232,58 @@ static inline bool sd_stage_kv(
     uint slot,
     uint kvh,
     uint kv_heads,
-    uint kept,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    device const uint *page_table,
     uint k0,
     uint live,
-    uint kv_bf16,
+    uint kv_fmt,
     uint tid) {
     constexpr uint NSG = BQ / 4u;
     bool odd = false;
-    if (kv_bf16 != 0u) {
+    if (kv_fmt == 2u) {
+        constexpr uint STEP = NSG * 2u;
+        uint d8 = (tid & 15u) << 3u;
+        uint t0 = tid >> 4u;
+        device const uchar *src_u = (device const uchar *)src;
+        #pragma unroll
+        for (uint t = t0; t < SD_BK; t += STEP) {
+            ulong2 out8 = ulong2(0ul);
+            if (t < live) {
+                uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
+                ulong base = ulong(kv_row) * kv_heads + kvh;
+                ulong off = base * SD_D + d8;
+                uchar4 r0 = *(device const uchar4 *)(src_u + off);
+                uchar4 r1 = *(device const uchar4 *)(src_u + off + 4u);
+                float4 f0 = sd_fp8_f4(r0);
+                float4 f1 = sd_fp8_f4(r1);
+                if constexpr (CHECK_V) {
+                    odd = odd
+                        || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
+                        || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
+                    out8 = ulong2(as_type<ulong>(sd_to_bf16(f0 * 0.25f)), as_type<ulong>(sd_to_bf16(f1 * 0.25f)));
+                } else {
+                    out8 = ulong2(as_type<ulong>(sd_to_bf16(f0)), as_type<ulong>(sd_to_bf16(f1)));
+                }
+            }
+            *(threadgroup ulong2 *)(&dst[t][d8]) = out8;
+        }
+        return odd;
+    }
+    if (kv_fmt == 1u) {
         // 16 threads per row x 8 bf16 (128-bit) = 2 rows/simdgroup.
         constexpr uint STEP = NSG * 2u;
         uint d8 = (tid & 15u) << 3u;
         uint t0 = tid >> 4u;
-        uint k0_mod = (kept >= SD_BK) ? (k0 % kept) : 0u;
         device const bfloat *src_b = (device const bfloat *)src;
         #pragma unroll
         for (uint t = t0; t < SD_BK; t += STEP) {
             ulong2 raw8 = ulong2(0ul);
             if (t < live) {
-                uint p = k0_mod + t;
-                uint pos = (kept >= SD_BK) ? ((p >= kept) ? (p - kept) : p) : ((k0 + t) % kept);
-                ulong base = (ulong(slot) * kept + pos) * kv_heads + kvh;
+                uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
+                ulong base = ulong(kv_row) * kv_heads + kvh;
                 raw8 = *(device const ulong2 *)(src_b + base * SD_D + d8);
                 if constexpr (CHECK_V) {
                     float4 f0 = float4(as_type<bfloat4>(raw8.x));
@@ -237,8 +305,8 @@ static inline bool sd_stage_kv(
     for (uint t = t0; t < SD_BK; t += NSG) {
         bfloat4 v = bfloat4(0.0bf);
         if (t < live) {
-            uint pos = (k0 + t) % kept;
-            ulong base = (ulong(slot) * kept + pos) * kv_heads + kvh;
+            uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
+            ulong base = ulong(kv_row) * kv_heads + kvh;
             float4 raw = *(device const float4 *)((device const float *)src + base * SD_D + d);
             if constexpr (CHECK_V) {
                 odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
@@ -276,8 +344,13 @@ static inline void sunk_dec_body(
     uint kept,
     uint rel_mode,
     uint splits,
-    uint kv_bf16,
+    uint kv_fmt,
     uint q_step,
+    device const uint *page_table,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
     uint tg_x,
     uint tid,
     threadgroup bfloat q_s[BQ][SD_D],
@@ -417,7 +490,7 @@ static inline void sunk_dec_body(
         for (uint ti = t_start; ti < t_end; ti++) {
             uint k0 = lo + ti * SD_BK;
             uint live = min(SD_BK, hi - k0);
-            sd_stage_kv<BQ, false>(kv_s, k, slot, kvh, kv_heads, kept, k0, live, kv_bf16, tid);
+            sd_stage_kv<BQ, false>(kv_s, k, slot, kvh, kv_heads, kept_mode, kept_param, page_shift, page_mask, page_table, k0, live, kv_fmt, tid);
             bool any_rel = (rel_win > 0u) && (max_pos >= k0) &&
                 (min_pos < k0 + SD_BK || (min_pos - (k0 + SD_BK - 1u)) < rel_win);
             int base_d = 0;
@@ -516,7 +589,7 @@ static inline void sunk_dec_body(
                     seen_s[r] = 1u;
                 }
             }
-            odd = sd_stage_kv<BQ, true>(kv_s, values, slot, kvh, kv_heads, kept, k0, live, kv_bf16, tid) || odd;
+            odd = sd_stage_kv<BQ, true>(kv_s, values, slot, kvh, kv_heads, kept_mode, kept_param, page_shift, page_mask, page_table, k0, live, kv_fmt, tid) || odd;
             uint flag = simd_or(odd ? 1u : 0u);
             if (lane == 0u) odd_s[simd] = flag;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -581,7 +654,7 @@ static inline void sunk_dec_body(
                                 uint key = k0 + tt;
                                 if (key >= from_s[r] && key < to_s[r]) {
                                     float vv = sd_load_v_scalar(
-                                        values, slot, kvh, kv_heads, kept, key, col, kv_bf16);
+                                        values, slot, kvh, kv_heads, kept_mode, kept_param, page_shift, page_mask, page_table, key, col, kv_fmt);
                                     acc_v += p_s[r][tt] * (vv * 0.25f);
                                 }
                             }
@@ -676,8 +749,13 @@ static inline void sunk_dec_body(
         constant uint &kept [[buffer(18)]],                                  \
         constant uint &rel_mode [[buffer(19)]],                              \
         constant uint &splits [[buffer(20)]],                                \
-        constant uint &kv_bf16 [[buffer(21)]],                               \
+        constant uint &kv_fmt [[buffer(21)]],                                \
         constant uint &q_step [[buffer(22)]],                                \
+        device const uint *page_table [[buffer(23)]],                        \
+        constant uint &kept_mode [[buffer(24)]],                             \
+        constant uint &kept_param [[buffer(25)]],                            \
+        constant uint &page_shift [[buffer(26)]],                            \
+        constant uint &page_mask [[buffer(27)]],                             \
         uint3 tg [[threadgroup_position_in_grid]],                           \
         uint tid [[thread_index_in_threadgroup]]) {                          \
         alignas(16) threadgroup bfloat q_s[BQ][SD_D];                        \
@@ -699,7 +777,8 @@ static inline void sunk_dec_body(
         sunk_dec_body<BQ>(                                                   \
             q, k, values, slots, positions, sinks, rel_a, rel_b, out,        \
             scale, rows, keys, heads, kv_heads, before, after,               \
-            sink_mode, rel_win, kept, rel_mode, splits, kv_bf16, q_step,     \
+            sink_mode, rel_win, kept, rel_mode, splits, kv_fmt, q_step,      \
+            page_table, kept_mode, kept_param, page_shift, page_mask,        \
             tg.x, tid,                                                       \
             q_s, kv_s, p_s, w_s, qr_s, kr_s, m_s, l_s, alpha_s,              \
             from_s, to_s, pos_s, slot_s, list_s, seen_s, odd_s);             \

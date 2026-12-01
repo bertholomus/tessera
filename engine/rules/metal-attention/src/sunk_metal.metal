@@ -28,6 +28,36 @@ static inline bfloat4 fs_bf16_hw(float4 v) {
     return bfloat4(select(clamped, v, nonfin));
 }
 
+// OCP E4M3 (FP8) to float4 decode (exact normals, subnormals, and NaN).
+static inline float4 fs_fp8_f4(uchar4 raw) {
+    uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
+    uint2 s = (u & 0x00800080u) << 8u;
+    uint2 m = u & 0x007F007Fu;
+    half4 norm = as_type<half4>(s | ((m << 7u) + 0x20002000u));
+    half4 sub = as_type<half4>(s | 0x40004000u | m) - as_type<half4>(s | 0x40004000u);
+    float4 val = float4(select(norm, sub, abs(norm) < half4(0.015625h)));
+    bool4 is_nan = (raw & uchar4(0x7Fu)) == uchar4(0x7Fu);
+    return select(val, float4(NAN), is_nan);
+}
+
+static inline uint fs_kept_row(
+    uint slot,
+    uint pos,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    device const uint *page_table) {
+    if (kept_mode == 0u) {
+        return slot * kept_param + pos;
+    }
+    if (kept_mode == 2u) {
+        return slot * kept_param + (pos % kept_param);
+    }
+    uint pg = page_table[slot * kept_param + (pos >> page_shift)];
+    return (pg << page_shift) | (pos & page_mask);
+}
+
 // Rescales one scalar simdgroup_float8x8 accumulator row-wise without spilling.
 static inline void fs_rescale_mat(thread simdgroup_float8x8 &mat, float a) {
     mat.thread_elements()[0] *= a;
@@ -71,10 +101,36 @@ static inline bool fs_stage_kv(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
+    uint kv_fmt) {
     bool odd = false;
     bool full = (live == FS_BK);
-    if (kv_bf16 != 0u) {
+    if (kv_fmt == 2u) {
+        uint d = (tid & 15u) << 3u;
+        uint t0 = tid >> 4u;
+        #pragma unroll
+        for (uint k = 0u; k < 2u; k++) {
+            uint t = t0 + (k << 4u);
+            ulong2 out8 = ulong2(0ul);
+            if (full || t < live) {
+                ulong off = (row0 + ulong(t) * step) * FS_D + d;
+                uchar4 r0 = *(device const uchar4 *)((device const uchar *)src + off);
+                uchar4 r1 = *(device const uchar4 *)((device const uchar *)src + off + 4u);
+                float4 f0 = fs_fp8_f4(r0);
+                float4 f1 = fs_fp8_f4(r1);
+                if constexpr (CHECK_V) {
+                    odd = odd
+                        || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
+                        || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
+                    out8 = ulong2(as_type<ulong>(bfloat4(f0 * 0.25f)), as_type<ulong>(bfloat4(f1 * 0.25f)));
+                } else {
+                    out8 = ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
+                }
+            }
+            *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = out8;
+        }
+        return odd;
+    }
+    if (kv_fmt == 1u) {
         uint d = (tid & 15u) << 3u;
         uint t0 = tid >> 4u;
         #pragma unroll
@@ -129,8 +185,8 @@ static inline void fs_stage_k(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
-    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid, kv_bf16);
+    uint kv_fmt) {
+    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid, kv_fmt);
 }
 
 static inline bool fs_stage_v(
@@ -140,8 +196,8 @@ static inline bool fs_stage_v(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
-    return fs_stage_kv<true>(dst, src, row0, step, live, tid, kv_bf16);
+    uint kv_fmt) {
+    return fs_stage_kv<true>(dst, src, row0, step, live, tid, kv_fmt);
 }
 
 // Ragged windowed attention, 8 simdgroups, register O, fused Toeplitz.
@@ -166,7 +222,12 @@ kernel void flash_sunk_metal(
     constant uint &rel_win [[buffer(17)]],
     constant uint &kept [[buffer(18)]],
     constant uint &rel_mode [[buffer(19)]],
-    constant uint &kv_bf16 [[buffer(20)]],
+    constant uint &kv_fmt [[buffer(20)]],
+    device const uint *page_table [[buffer(21)]],
+    constant uint &kept_mode [[buffer(22)]],
+    constant uint &kept_param [[buffer(23)]],
+    constant uint &page_shift [[buffer(24)]],
+    constant uint &page_mask [[buffer(25)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
@@ -281,10 +342,11 @@ kernel void flash_sunk_metal(
         simdgroup_float8x8 o10 = o00, o11 = o00, o12 = o00, o13 = o00;
 
         for (uint k0 = (lo / FS_BK) * FS_BK; k0 < hi; k0 += FS_BK) {
-            // A ring of whole blocks keeps each block unbroken.
-            ulong row0 = (ulong(slot) * kept + (k0 % kept)) * kv_heads + kvh;
+            // A ring or page of whole blocks keeps each block unbroken.
+            uint kv_row0 = fs_kept_row(slot, k0, kept_mode, kept_param, page_shift, page_mask, page_table);
+            ulong row0 = ulong(kv_row0) * kv_heads + kvh;
             uint live = min(FS_BK, hi - k0);
-            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_bf16);
+            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_fmt);
 
             int d_start = p_base - int(k0) - 31;
             bool use_toep = contig && (d_start + 63 >= 0) && (d_start < int(rel_win));
@@ -361,7 +423,7 @@ kernel void flash_sunk_metal(
             }
 
             // Values replace keys while scores soften, scaled down.
-            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid, kv_bf16);
+            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid, kv_fmt);
 
             threadgroup float *q_acc = p_s + sg_q * 320u;
             if (use_toep) {
@@ -501,9 +563,15 @@ kernel void flash_sunk_metal(
                                 uint key = k0 + tt;
                                 if (key >= from_s[r] && key < to_s[r]) {
                                     ulong vb = (row0 + ulong(tt) * kv_heads) * FS_D + col;
-                                    float vv = (kv_bf16 != 0u)
-                                        ? float(((device const bfloat *)values)[vb])
-                                        : ((device const float *)values)[vb];
+                                    float vv;
+                                    if (kv_fmt == 2u) {
+                                        uchar raw = ((device const uchar *)values)[vb];
+                                        vv = fs_fp8_f4(uchar4(raw)).x;
+                                    } else if (kv_fmt == 1u) {
+                                        vv = float(((device const bfloat *)values)[vb]);
+                                    } else {
+                                        vv = ((device const float *)values)[vb];
+                                    }
                                     acc_v += p_s[r * 32u + tt] * (vv * 0.25f);
                                 }
                             }

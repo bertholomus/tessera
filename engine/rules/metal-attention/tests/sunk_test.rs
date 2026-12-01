@@ -4,10 +4,11 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
+use tessera_codegen::kept;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Dialect, Limits, Pins, Platform, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
@@ -974,7 +975,7 @@ fn sunk_metal_matches() {
     ];
     for c in wide {
         let g = graph(c);
-        for kv_form in [F32_FORM, BF16_FORM] {
+        for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
             let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
             for launch in LAUNCHES {
                 let inputs = feeds(c, launch, &mut draws);
@@ -986,12 +987,67 @@ fn sunk_metal_matches() {
                 assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
                 let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                let min_cos = if kv_form.name() == "fp8" {
+                    0.995
+                } else {
+                    0.9999
+                };
                 assert!(
-                    cos > 0.9999,
+                    cos > min_cos,
                     "{c:?} kv={} on {launch:?}: cos {cos}",
                     kv_form.name()
                 );
             }
+        }
+    }
+}
+
+/// Runs on a Metal GPU with paged FP8 KV and a reversed page table.
+#[test]
+fn sunk_metal_paged_fp8_matches() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let plat = Device::guess(&settings).platform;
+    if plat.backend != "metal" || !plat.limits.msl_bfloat {
+        return;
+    }
+    let paged = kept::named("paged").unwrap();
+    let mut draws = Noise(89);
+    for c in [
+        case(Mask::Causal, [4, 2, 128, 1, 3]),
+        case(Mask::Back(37), [4, 4, 128, 2, 5]),
+    ] {
+        let g = graph(c);
+        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+        for launch in LAUNCHES {
+            let inputs = feeds(c, launch, &mut draws);
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let mut device = Device::guess(&settings)
+                .favoring(METAL)
+                .pinned(Pins::all(F32_FORM).kept(FP8_FORM));
+            device.kept = paged;
+            let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
+            assert!(kernels(&plan).contains(&METAL), "paged {c:?}: {launch:?}");
+            let got = advance(
+                &mut runner,
+                plan,
+                |p| {
+                    let table = p.table;
+                    let mut r = open(p, &settings).unwrap();
+                    if let Some(table) = table {
+                        let pages: Vec<u8> = (0..table.len as u32)
+                            .rev()
+                            .flat_map(u32::to_le_bytes)
+                            .collect();
+                        r.held_mut().upload(table, &pages).unwrap();
+                    }
+                    r
+                },
+                &inputs,
+            );
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(cos > 0.995, "paged fp8 {c:?} on {launch:?}: cos {cos}");
         }
     }
 }

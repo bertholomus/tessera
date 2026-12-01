@@ -77,13 +77,20 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ),
 ];
 
-fn uses_mma(m: usize) -> bool {
-    (5..=8).contains(&m)
+const Q4_WIDE_N: usize = SPLIT_K_MAX_TILES * 32;
+const Q4_WIDE_ENTRIES: [&str; 4] = ["bm_q4_0_w5", "bm_q4_0_w6", "bm_q4_0_w7", "bm_q4_0_w8"];
+
+fn uses_q4_wide(form: &str, m: usize, n: usize) -> bool {
+    form == "q4_0" && (5..=8).contains(&m) && n > Q4_WIDE_N
 }
 
-fn split_k(m: usize, n: usize, k: usize) -> usize {
+fn uses_mma(form: &str, m: usize, n: usize) -> bool {
+    (5..=8).contains(&m) && !uses_q4_wide(form, m, n)
+}
+
+fn split_k(form: &str, m: usize, n: usize, k: usize) -> usize {
     let n_tiles = n.div_ceil(32);
-    if !uses_mma(m) || k < SPLIT_K_MIN_K || n_tiles > SPLIT_K_MAX_TILES {
+    if !uses_mma(form, m, n) || k < SPLIT_K_MIN_K || n_tiles > SPLIT_K_MAX_TILES {
         return 1;
     }
     let max_by_k = (k / 32) / SPLIT_K_MIN_BLOCKS;
@@ -95,8 +102,11 @@ fn split_k(m: usize, n: usize, k: usize) -> usize {
 }
 
 fn cols_per_tg(form: &str, m: usize, n: usize) -> usize {
-    if uses_mma(m) {
+    if uses_mma(form, m, n) {
         return 32;
+    }
+    if uses_q4_wide(form, m, n) {
+        return 8;
     }
     match form {
         "int4_g32" | "q4_0" if m == 1 && n <= SMALL_N => 8,
@@ -105,8 +115,8 @@ fn cols_per_tg(form: &str, m: usize, n: usize) -> usize {
     }
 }
 
-fn row_tiles(m: usize) -> usize {
-    if uses_mma(m) {
+fn row_tiles(form: &str, m: usize, n: usize) -> usize {
+    if uses_mma(form, m, n) || uses_q4_wide(form, m, n) {
         1
     } else {
         m.div_ceil(TILE_ROWS)
@@ -114,6 +124,9 @@ fn row_tiles(m: usize) -> usize {
 }
 
 fn entry(form: &str, m: usize, n: usize) -> Option<&'static str> {
+    if uses_q4_wide(form, m, n) {
+        return Some(Q4_WIDE_ENTRIES[m - 5]);
+    }
     let (_, names, small_m1) = ENTRIES.iter().find(|(name, _, _)| *name == form)?;
     if m == 1
         && n <= SMALL_N
@@ -137,7 +150,7 @@ fn entry(form: &str, m: usize, n: usize) -> Option<&'static str> {
     guess = if self.m <= 8 { GUESS } else { tessera_lower::GUESS },
     accepts = accepts,
     emits = crate::f32_only,
-    needs = metal_needs(uses_mma(self.m)),
+    needs = metal_needs(uses_mma(self.form.name(), self.m, self.n)),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
@@ -226,9 +239,14 @@ fn metal_needs(mma: bool) -> Needs {
 }
 
 fn load(b: &BlockMetal, _: usize) -> Option<Load> {
-    let rtiles = row_tiles(b.m);
-    let down = if uses_mma(b.m) { b.splits } else { rtiles };
-    let cols = cols_per_tg(b.form.name(), b.m, b.n);
+    let name = b.form.name();
+    let rtiles = row_tiles(name, b.m, b.n);
+    let down = if uses_mma(name, b.m, b.n) {
+        b.splits
+    } else {
+        rtiles
+    };
+    let cols = cols_per_tg(name, b.m, b.n);
     let groups = b.n.div_ceil(cols) * down;
     let mut l = Load {
         threads: groups * THREADS,
@@ -249,8 +267,9 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
 }
 
 fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
-    let cols = cols_per_tg(b.form.name(), b.m, b.n);
-    let mma = uses_mma(b.m);
+    let name = b.form.name();
+    let cols = cols_per_tg(name, b.m, b.n);
+    let mma = uses_mma(name, b.m, b.n);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -263,7 +282,7 @@ fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(b.splits));
         b.splits
     } else {
-        row_tiles(b.m)
+        row_tiles(name, b.m, b.n)
     };
     vec![Launch {
         args,
@@ -308,7 +327,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let m = tree.elements(x) / k;
     let ent = entry(form.name(), m, n)?;
-    let splits = split_k(m, n, k);
+    let splits = split_k(form.name(), m, n, k);
     let d0 = Draft::new(
         BlockMetal {
             m,
