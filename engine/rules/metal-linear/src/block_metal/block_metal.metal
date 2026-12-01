@@ -70,11 +70,156 @@ static inline void bm_decode8(
     }
 }
 
+// Unpacks 8 Q4_0 bytes into low and high halves.
+static inline void bm_q4_unpack8(
+    ushort2 r0,
+    ushort2 r1,
+    thread half4 &lo_a,
+    thread half4 &lo_b,
+    thread half4 &hi_a,
+    thread half4 &hi_b) {
+    ushort2 l0 = ushort2(r0.x & 0xFu, (r0.x >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 l1 = ushort2(r0.y & 0xFu, (r0.y >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 l2 = ushort2(r1.x & 0xFu, (r1.x >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 l3 = ushort2(r1.y & 0xFu, (r1.y >> 8u) & 0xFu) | ushort2(0x6400u);
+    lo_a = half4(as_type<half2>(l0), as_type<half2>(l1)) - half4(1032.0h);
+    lo_b = half4(as_type<half2>(l2), as_type<half2>(l3)) - half4(1032.0h);
+
+    ushort2 s0 = r0 >> 4u;
+    ushort2 s1 = r1 >> 4u;
+    ushort2 h0 = ushort2(s0.x & 0xFu, (s0.x >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 h1 = ushort2(s0.y & 0xFu, (s0.y >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 h2 = ushort2(s1.x & 0xFu, (s1.x >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 h3 = ushort2(s1.y & 0xFu, (s1.y >> 8u) & 0xFu) | ushort2(0x6400u);
+    hi_a = half4(as_type<half2>(h0), as_type<half2>(h1)) - half4(1032.0h);
+    hi_b = half4(as_type<half2>(h2), as_type<half2>(h3)) - half4(1032.0h);
+}
+
 template <uint KIND>
 static inline constexpr uint bm_block_bytes() {
     if constexpr (KIND == BM_MXFP8) return 33u;
     else if constexpr (KIND == BM_Q8_0) return 34u;
     else return 18u;
+}
+
+// 2-lane-per-block coalesced Q4_0 decode (16 blocks = 288 B/warp, zero SMEM).
+template <uint MT, uint NC>
+static inline void bm_q4_dec_body(
+    device const float *x,
+    device const uchar *w,
+    device float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint2 tg,
+    uint tid) {
+    constexpr uint BB = 18u;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint col0 = (tg.x * 4u + sg) * NC;
+    uint r0 = tg.y * MT;
+    if (col0 >= n || r0 >= m) return;
+
+    uint nblk = k >> 5u;
+    ulong row_bytes = ulong(nblk) * ulong(BB);
+    uint b0 = lane >> 1u;
+    uint half_b = lane & 1u;
+    uint boff_in = 2u + half_b * 8u;
+    uint elem_lo = half_b * 8u;
+    device const uchar *p0 = w + ulong(col0) * row_bytes;
+
+    ulong xrow[MT];
+    #pragma unroll
+    for (uint r = 0u; r < MT; r++) {
+        xrow[r] = ulong(min(r0 + r, m - 1u)) * ulong(k);
+    }
+
+    float acc[NC][MT];
+    #pragma unroll
+    for (uint c = 0u; c < NC; c++) {
+        #pragma unroll
+        for (uint r = 0u; r < MT; r++) {
+            acc[c][r] = 0.0f;
+        }
+    }
+
+    for (uint blk = b0; blk < nblk; blk += 16u) {
+        ulong boff = ulong(blk) * ulong(BB);
+        uint xoff_lo = (blk << 5u) + elem_lo;
+        uint xoff_hi = xoff_lo + 16u;
+
+        if constexpr (MT <= 2u) {
+            float4 xla[MT], xlb[MT], xha[MT], xhb[MT];
+            #pragma unroll
+            for (uint r = 0u; r < MT; r++) {
+                device const float *xl = x + xrow[r] + ulong(xoff_lo);
+                device const float *xh = x + xrow[r] + ulong(xoff_hi);
+                xla[r] = *(device const float4 *)(xl);
+                xlb[r] = *(device const float4 *)(xl + 4u);
+                xha[r] = *(device const float4 *)(xh);
+                xhb[r] = *(device const float4 *)(xh + 4u);
+            }
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                if (c == 0u || col0 + c < n) {
+                    device const uchar *bp = p0 + ulong(c) * row_bytes + boff;
+                    float sc = float(*(device const half *)bp);
+                    ushort2 r0q = *(device const packed_ushort2 *)(bp + boff_in);
+                    ushort2 r1q = *(device const packed_ushort2 *)(bp + boff_in + 4u);
+                    half4 la, lb, ha, hb;
+                    bm_q4_unpack8(r0q, r1q, la, lb, ha, hb);
+                    float4 fla = float4(la), flb = float4(lb);
+                    float4 fha = float4(ha), fhb = float4(hb);
+                    #pragma unroll
+                    for (uint r = 0u; r < MT; r++) {
+                        float d = dot(xla[r], fla) + dot(xlb[r], flb) + dot(xha[r], fha) + dot(xhb[r], fhb);
+                        acc[c][r] = fma(sc, d, acc[c][r]);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                if (c == 0u || col0 + c < n) {
+                    device const uchar *bp = p0 + ulong(c) * row_bytes + boff;
+                    float sc = float(*(device const half *)bp);
+                    ushort2 r0q = *(device const packed_ushort2 *)(bp + boff_in);
+                    ushort2 r1q = *(device const packed_ushort2 *)(bp + boff_in + 4u);
+                    half4 la, lb, ha, hb;
+                    bm_q4_unpack8(r0q, r1q, la, lb, ha, hb);
+                    float4 fla = float4(la), flb = float4(lb);
+                    float4 fha = float4(ha), fhb = float4(hb);
+                    #pragma unroll
+                    for (uint r = 0u; r < MT; r++) {
+                        device const float *xl = x + xrow[r] + ulong(xoff_lo);
+                        device const float *xh = x + xrow[r] + ulong(xoff_hi);
+                        float4 xla = *(device const float4 *)(xl);
+                        float4 xlb = *(device const float4 *)(xl + 4u);
+                        float4 xha = *(device const float4 *)(xh);
+                        float4 xhb = *(device const float4 *)(xh + 4u);
+                        float d = dot(xla, fla) + dot(xlb, flb) + dot(xha, fha) + dot(xhb, fhb);
+                        acc[c][r] = fma(sc, d, acc[c][r]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0u; r < MT; r++) {
+        float sums[NC];
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++) {
+            sums[c] = simd_sum(acc[c][r]);
+        }
+        if (lane == 0u && r0 + r < m) {
+            ulong ob = ulong(r0 + r) * ulong(n) + ulong(col0);
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                if (c == 0u || col0 + c < n) out[ob + c] = sums[c];
+            }
+        }
+    }
 }
 
 // NC output columns per warp, MT rows per tile.
@@ -88,6 +233,10 @@ static inline void bm_dec_body(
     uint k,
     uint2 tg,
     uint tid) {
+    if constexpr (KIND == BM_Q4_0) {
+        bm_q4_dec_body<MT, NC>(x, w, out, m, n, k, tg, tid);
+        return;
+    }
     constexpr uint BB = bm_block_bytes<KIND>();
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
@@ -322,3 +471,7 @@ BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u)
 BM_DEF(bm_q4_0_m1_c2, BM_Q4_0, 1u, 2u)
 BM_FORM(bm_q4_0, BM_Q4_0, 8u)
+BM_DEF(bm_q4_0_w5, BM_Q4_0, 5u, 2u)
+BM_DEF(bm_q4_0_w6, BM_Q4_0, 6u, 2u)
+BM_DEF(bm_q4_0_w7, BM_Q4_0, 7u, 2u)
+BM_DEF(bm_q4_0_w8, BM_Q4_0, 8u, 2u)
