@@ -243,59 +243,44 @@ static inline bool sd_stage_kv(
     uint tid) {
     constexpr uint NSG = BQ / 4u;
     bool odd = false;
-    if (kv_fmt == 2u) {
+    if (kv_fmt != 0u) {
+        // 16 threads per row x 8 elements = 2 rows/simdgroup.
         constexpr uint STEP = NSG * 2u;
         uint d8 = (tid & 15u) << 3u;
         uint t0 = tid >> 4u;
-        device const uchar *src_u = (device const uchar *)src;
         #pragma unroll
         for (uint t = t0; t < SD_BK; t += STEP) {
             ulong2 out8 = ulong2(0ul);
             if (t < live) {
                 uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
-                ulong base = ulong(kv_row) * kv_heads + kvh;
-                ulong off = base * SD_D + d8;
-                uchar4 r0 = *(device const uchar4 *)(src_u + off);
-                uchar4 r1 = *(device const uchar4 *)(src_u + off + 4u);
-                float4 f0 = sd_fp8_f4(r0);
-                float4 f1 = sd_fp8_f4(r1);
-                if constexpr (CHECK_V) {
-                    odd = odd
-                        || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
-                        || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
-                    out8 = ulong2(as_type<ulong>(sd_to_bf16(f0 * 0.25f)), as_type<ulong>(sd_to_bf16(f1 * 0.25f)));
-                } else {
+                ulong off = (ulong(kv_row) * kv_heads + kvh) * SD_D + d8;
+                if (kv_fmt == 2u) {
+                    device const uchar *p = (device const uchar *)src + off;
+                    uchar4 r0 = *(device const uchar4 *)p;
+                    uchar4 r1 = *(device const uchar4 *)(p + 4u);
+                    float4 f0 = sd_fp8_f4(r0);
+                    float4 f1 = sd_fp8_f4(r1);
+                    if constexpr (CHECK_V) {
+                        odd = odd
+                            || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
+                            || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
+                        f0 *= 0.25f;
+                        f1 *= 0.25f;
+                    }
                     out8 = ulong2(as_type<ulong>(sd_to_bf16(f0)), as_type<ulong>(sd_to_bf16(f1)));
+                } else {
+                    out8 = *(device const ulong2 *)((device const bfloat *)src + off);
+                    if constexpr (CHECK_V) {
+                        float4 f0 = float4(as_type<bfloat4>(out8.x));
+                        float4 f1 = float4(as_type<bfloat4>(out8.y));
+                        odd = odd
+                            || any((as_type<uint4>(f0) & uint4(0x7F800000u)) == uint4(0x7F800000u))
+                            || any((as_type<uint4>(f1) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                        out8 = ulong2(as_type<ulong>(sd_to_bf16(f0 * 0.25f)), as_type<ulong>(sd_to_bf16(f1 * 0.25f)));
+                    }
                 }
             }
             *(threadgroup ulong2 *)(&dst[t][d8]) = out8;
-        }
-        return odd;
-    }
-    if (kv_fmt == 1u) {
-        // 16 threads per row x 8 bf16 (128-bit) = 2 rows/simdgroup.
-        constexpr uint STEP = NSG * 2u;
-        uint d8 = (tid & 15u) << 3u;
-        uint t0 = tid >> 4u;
-        device const bfloat *src_b = (device const bfloat *)src;
-        #pragma unroll
-        for (uint t = t0; t < SD_BK; t += STEP) {
-            ulong2 raw8 = ulong2(0ul);
-            if (t < live) {
-                uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
-                ulong base = ulong(kv_row) * kv_heads + kvh;
-                raw8 = *(device const ulong2 *)(src_b + base * SD_D + d8);
-                if constexpr (CHECK_V) {
-                    float4 f0 = float4(as_type<bfloat4>(raw8.x));
-                    float4 f1 = float4(as_type<bfloat4>(raw8.y));
-                    odd = odd
-                        || any((as_type<uint4>(f0) & uint4(0x7F800000u)) == uint4(0x7F800000u))
-                        || any((as_type<uint4>(f1) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                    raw8.x = as_type<ulong>(sd_to_bf16(f0 * 0.25f));
-                    raw8.y = as_type<ulong>(sd_to_bf16(f1 * 0.25f));
-                }
-            }
-            *(threadgroup ulong2 *)(&dst[t][d8]) = raw8;
         }
         return odd;
     }

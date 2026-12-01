@@ -83,19 +83,10 @@ pub(crate) fn sunk_kept_params(
     if context == 0 {
         return None;
     }
-    if let Some(page) = layout.page() {
-        if !page.is_power_of_two() {
-            return None;
-        }
-        let pages = context.div_ceil(page);
-        Some((1, pages, page.trailing_zeros() as usize, page - 1))
-    } else if layout.name() == "dense" {
-        Some((0, context, 0, 0))
-    } else if layout.name() == "ring" {
-        Some((2, context, 0, 0))
-    } else {
-        None
+    if layout.name() == "ring" {
+        return Some((2, context, 0, 0));
     }
+    crate::attn_metal::kept_params(layout, context)
 }
 
 pub(crate) fn sunk_kv_fmt(form: &dyn Stored) -> Option<u32> {
