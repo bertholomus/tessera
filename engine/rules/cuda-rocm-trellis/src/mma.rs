@@ -16,6 +16,8 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
 const ROCM_SMEM_T1: usize = 24 * 1024;
 const ROCM_SMEM_T2: usize = 32 * 1024;
 const ROCM_SMEM_PRE: usize = 21_504;
+/// x rows the ROCm `_v1`, `_v3`, `_n1`, `_n2` entries stage.
+const ROCM_NARROW_ROWS: [usize; 4] = [1, 3, 4, 8];
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     if is_k2_form(t.bits, t.book) {
@@ -41,15 +43,73 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
 }
 
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
-    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
-        (16, 4, 0, true, true) => "rocm_dtr_k4_t1s",
-        (16, 4, 0, true, false) => "rocm_dtr_k4_t1",
-        (16, 4, 0, false, true) => "rocm_dtr_k4_p1s",
-        (16, 4, 0, false, false) => "rocm_dtr_k4_p1",
-        (32, 4, 0, true, true) => "rocm_dtr_k4_t2s",
-        (32, 4, 0, true, false) => "rocm_dtr_k4_t2",
-        (16, _, _, _, _) => "rocm_dtr_gen1",
-        (_, _, _, _, _) => "rocm_dtr_gen2",
+    let generic = if t.tile == 16 {
+        "rocm_dtr_gen1"
+    } else {
+        "rocm_dtr_gen2"
+    };
+    let set = match (t.bits, t.book, t.turned) {
+        (4, 0, true) => [
+            "rocm_dtr_k4_t1",
+            "rocm_dtr_k4_t1s",
+            "rocm_dtr_k4_v1",
+            "rocm_dtr_k4_v1s",
+            "rocm_dtr_k4_v3",
+            "rocm_dtr_k4_v3s",
+            "rocm_dtr_k4_n1",
+            "rocm_dtr_k4_n1s",
+            "rocm_dtr_k4_n2",
+            "rocm_dtr_k4_n2s",
+        ],
+        (4, 0, false) => [
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
+        ],
+        (3, 2, true) => [
+            "rocm_dtr_k3_pmcgx_t1",
+            "rocm_dtr_k3_pmcgx_t1s",
+            "rocm_dtr_k3_pmcgx_v1",
+            "rocm_dtr_k3_pmcgx_v1s",
+            "rocm_dtr_k3_pmcgx_v3",
+            "rocm_dtr_k3_pmcgx_v3s",
+            "rocm_dtr_k3_pmcgx_n1",
+            "rocm_dtr_k3_pmcgx_n1s",
+            "rocm_dtr_k3_pmcgx_n2",
+            "rocm_dtr_k3_pmcgx_n2s",
+        ],
+        (2, 2, true) => [
+            "rocm_dtr_k2_pmcgx_t1",
+            "rocm_dtr_k2_pmcgx_t1s",
+            "rocm_dtr_k2_pmcgx_v1",
+            "rocm_dtr_k2_pmcgx_v1s",
+            "rocm_dtr_k2_pmcgx_v3",
+            "rocm_dtr_k2_pmcgx_v3s",
+            "rocm_dtr_k2_pmcgx_n1",
+            "rocm_dtr_k2_pmcgx_n1s",
+            "rocm_dtr_k2_pmcgx_n2",
+            "rocm_dtr_k2_pmcgx_n2s",
+        ],
+        _ => return generic,
+    };
+    let mut rows = 0;
+    for (at, &most) in ROCM_NARROW_ROWS.iter().enumerate().rev() {
+        if t.m <= most {
+            rows = 2 * (at + 1);
+        }
+    }
+    match (t.tile, t.ks > 1, t.bits, t.turned) {
+        (16, split, _, _) => set[usize::from(split) + rows],
+        (32, false, 4, true) => "rocm_dtr_k4_t2",
+        (32, true, 4, true) => "rocm_dtr_k4_t2s",
+        _ => generic,
     }
 }
 
@@ -65,6 +125,26 @@ fn rocm_small_needs(tile: usize) -> Needs {
     )
 }
 
+/// 32-bit registers in one SM, sm_50 through sm_12x.
+const SM_REGISTERS: usize = 64 * 1024;
+
+/// The fewest resident threads of any SM from sm_80 on.
+const SM_THREADS: usize = 1536;
+
+/// The fewest shared bytes of any SM from sm_80 on.
+const SM_SHARED: usize = 100 * 1024;
+
+/// Registers per thread `dtr_gen1` holds without spills.
+const GEN1_REGISTERS: usize = 80;
+
+/// Groups of `dtr_gen1` one SM keeps resident.
+fn gen1_groups() -> usize {
+    let by_registers = SM_REGISTERS / (THREADS * GEN1_REGISTERS);
+    by_registers
+        .min(SM_THREADS / THREADS)
+        .min(SM_SHARED / DTR_SMEM)
+}
+
 fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
     let def = match entry {
@@ -73,9 +153,10 @@ fn dtr_source(t: &TrellisMma) -> Source {
         "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
         _ => "DTR_GEN_BLK",
     };
+    let fit = (entry == "dtr_gen1").then(gen1_groups);
     let mut defs = Vec::new();
-    if let Some(v) = t.min_blocks {
-        defs.push((def, v as usize));
+    if let Some(v) = t.min_blocks.map(|v| v as usize).or(fit) {
+        defs.push((def, v));
     }
     defs.push(("MMA_ONLY_KIND", 1));
     if is_k2_form(t.bits, t.book) {
@@ -291,11 +372,39 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         (32, 8, 0, true, false, true) => "dtr_pre_k4_t4r",
         (32, 8, 0, true, true, _) => "dtr_pre_k4_t4s",
         (32, 8, 0, true, false, false) => "dtr_pre_k4_t4",
-        (128, _, _, _, _, _) => "dtr_pre_gen16",
-        (64, _, _, _, _, _) => "dtr_pre_gen8",
-        (_, _, _, _, _, _) => "dtr_pre_gen4",
+        (tile, ..) => {
+            let (k2, book) = pgen_branch(t);
+            PGEN[pre_nt(tile).ilog2() as usize - 2][k2 as usize / 2 - 2][book as usize]
+        }
     }
 }
+
+/// Rows of one prefill tile thread group.
+fn pre_nt(tile: usize) -> usize {
+    match tile {
+        128 => 16,
+        64 => 8,
+        _ => 4,
+    }
+}
+
+/// The `k2` and `book` gen branch for `t`.
+fn pgen_branch(t: &TrellisPreMma) -> (u32, u32) {
+    let k2 = if matches!(t.bits, 4 | 6) { t.bits } else { 8 };
+    let book = if matches!(t.book, 1 | 2) { t.book } else { 0 };
+    (k2, book)
+}
+
+/// Gen entry names in `prefill.cu`, by `nt`, `k2` and `book`.
+macro_rules! pgen_names {
+    ($($nt:literal),*) => { [$(pgen_names!(@k2 $nt, 4, 6, 8)),*] };
+    (@k2 $nt:literal, $($k:literal),*) => { [$(pgen_names!(@book $nt, $k, 0, 1, 2)),*] };
+    (@book $nt:literal, $k:literal, $($b:literal),*) => {
+        [$(concat!("dtr_pre_gen", $nt, "_k", $k, "_b", $b)),*]
+    };
+}
+
+const PGEN: [[[&str; 3]; 3]; 3] = pgen_names!(4, 8, 16);
 
 fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
@@ -316,21 +425,15 @@ fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let entry = dtr_pre_entry(t);
     let k2 = is_k2_form(t.bits, t.book);
-    let def = if k2 {
-        match t.tile {
+    let def = match entry {
+        "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
+        "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
+        "dtr_pre_k4_t4" | "dtr_pre_k4_t4s" | "dtr_pre_k4_t4r" => "DTR_T4_BLK",
+        _ => match t.tile {
             128 => "PTR_GEN16_BLK",
             64 => "DTR_GEN8_BLK",
             _ => "DTR_GEN4_BLK",
-        }
-    } else {
-        match entry {
-            "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
-            "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
-            "dtr_pre_k4_t4" | "dtr_pre_k4_t4s" | "dtr_pre_k4_t4r" => "DTR_T4_BLK",
-            "dtr_pre_gen16" => "PTR_GEN16_BLK",
-            "dtr_pre_gen8" => "DTR_GEN8_BLK",
-            _ => "DTR_GEN4_BLK",
-        }
+        },
     };
     let only_k4 = !k2 && !entry.contains("_gen");
     let mut defs = prefill_dtr_defs(
@@ -342,18 +445,15 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
         t.o_bf16,
     );
     if !only_k4 {
-        let nt = match t.tile {
-            128 => 16,
-            64 => 8,
-            _ => 4,
-        };
         defs.push(("PRE_ONLY_DTR_GEN", 1));
-        defs.push(("PRE_ONLY_NT", nt));
+        defs.push(("PRE_ONLY_NT", pre_nt(t.tile)));
         if k2 {
             defs.push(("PRE_ONLY_K2_GEN", 1));
-            defs.push(("PRE_ONLY_BOOK", t.book as usize));
-            defs.push(("PRE_ONLY_K2", t.bits as usize));
         }
+        // One branch: the K2 form's own, else the gen dispatch's.
+        let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
+        defs.push(("PRE_ONLY_BOOK", book as usize));
+        defs.push(("PRE_ONLY_K2", bits as usize));
     }
     prefill_source_with(entry, defs)
 }
