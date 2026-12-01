@@ -25,7 +25,10 @@ const MAX_ROWS: usize = 32;
 const MIN_KEYS: usize = 256;
 const REDUCE_THREADS: usize = WIDTH;
 const TARGET_GROUPS: usize = 40;
-const SOURCE: &str = include_str!("sunk_dec_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("kv.metal"),
+    include_str!("sunk_dec_metal.metal")
+);
 /// Low default guess so Metal prefers shared-KV decode over `listed_split`.
 const GUESS: f64 = 1.0e-13;
 

@@ -1,8 +1,3 @@
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-
-using namespace metal;
-
 constant uint FS_BQ = 32u;
 constant uint FS_BK = 32u;
 constant uint FS_D = 128u;
@@ -26,36 +21,6 @@ static inline bfloat4 fs_bf16_hw(float4 v) {
     bool4 nonfin = (as_type<uint4>(v) & uint4(0x7F800000u)) == uint4(0x7F800000u);
     float4 clamped = clamp(v, float4(-3.38953139e38f), float4(3.38953139e38f));
     return bfloat4(select(clamped, v, nonfin));
-}
-
-// Decodes OCP E4M3 bytes to float4.
-static inline float4 fs_fp8_f4(uchar4 raw) {
-    uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
-    uint2 s = (u & 0x00800080u) << 8u;
-    uint2 m = u & 0x007F007Fu;
-    half4 norm = as_type<half4>(s | ((m << 7u) + 0x20002000u));
-    half4 sub = as_type<half4>(s | 0x40004000u | m) - as_type<half4>(s | 0x40004000u);
-    float4 val = float4(select(norm, sub, abs(norm) < half4(0.015625h)));
-    bool4 is_nan = (raw & uchar4(0x7Fu)) == uchar4(0x7Fu);
-    return select(val, float4(NAN), is_nan);
-}
-
-static inline uint fs_kept_row(
-    uint slot,
-    uint pos,
-    uint kept_mode,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    device const uint *page_table) {
-    if (kept_mode == 0u) {
-        return slot * kept_param + pos;
-    }
-    if (kept_mode == 2u) {
-        return slot * kept_param + (pos % kept_param);
-    }
-    uint pg = page_table[slot * kept_param + (pos >> page_shift)];
-    return (pg << page_shift) | (pos & page_mask);
 }
 
 // Rescales one scalar simdgroup_float8x8 accumulator row-wise without spilling.
@@ -104,7 +69,7 @@ static inline bool fs_stage_kv(
     uint kv_fmt) {
     bool odd = false;
     bool full = (live == FS_BK);
-    if (kv_fmt == 2u) {
+    if (kv_fmt != 0u) {
         uint d = (tid & 15u) << 3u;
         uint t0 = tid >> 4u;
         #pragma unroll
@@ -113,45 +78,7 @@ static inline bool fs_stage_kv(
             ulong2 out8 = ulong2(0ul);
             if (full || t < live) {
                 ulong off = (row0 + ulong(t) * step) * FS_D + d;
-                uchar4 r0 = *(device const uchar4 *)((device const uchar *)src + off);
-                uchar4 r1 = *(device const uchar4 *)((device const uchar *)src + off + 4u);
-                float4 f0 = fs_fp8_f4(r0);
-                float4 f1 = fs_fp8_f4(r1);
-                if constexpr (CHECK_V) {
-                    odd = odd
-                        || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
-                        || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
-                    out8 = ulong2(as_type<ulong>(bfloat4(f0 * 0.25f)), as_type<ulong>(bfloat4(f1 * 0.25f)));
-                } else {
-                    out8 = ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
-                }
-            }
-            *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = out8;
-        }
-        return odd;
-    }
-    if (kv_fmt == 1u) {
-        uint d = (tid & 15u) << 3u;
-        uint t0 = tid >> 4u;
-        #pragma unroll
-        for (uint k = 0u; k < 2u; k++) {
-            uint t = t0 + (k << 4u);
-            ulong2 out8 = ulong2(0ul);
-            if (full || t < live) {
-                ulong off = (row0 + ulong(t) * step) * FS_D + d;
-                ulong2 raw8 = *(device const ulong2 *)((device const bfloat *)src + off);
-                if constexpr (CHECK_V) {
-                    ushort4 u0 = as_type<ushort4>(raw8.x);
-                    ushort4 u1 = as_type<ushort4>(raw8.y);
-                    odd = odd
-                        || any((u0 & ushort4(0x7F80u)) == ushort4(0x7F80u))
-                        || any((u1 & ushort4(0x7F80u)) == ushort4(0x7F80u));
-                    bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(raw8.x)) * 0.25f);
-                    bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(raw8.y)) * 0.25f);
-                    out8 = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
-                } else {
-                    out8 = raw8;
-                }
+                out8 = kv_load8_bf16<CHECK_V>(src, off, kv_fmt, odd);
             }
             *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = out8;
         }
@@ -343,7 +270,7 @@ kernel void flash_sunk_metal(
 
         for (uint k0 = (lo / FS_BK) * FS_BK; k0 < hi; k0 += FS_BK) {
             // Rings and pages of whole blocks keep blocks contiguous.
-            uint kv_row0 = fs_kept_row(slot, k0, kept_mode, kept_param, page_shift, page_mask, page_table);
+            uint kv_row0 = kv_kept_row(slot, k0, kept_mode, kept_param, page_shift, page_mask, page_table);
             ulong row0 = ulong(kv_row0) * kv_heads + kvh;
             uint live = min(FS_BK, hi - k0);
             fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_fmt);
@@ -566,7 +493,7 @@ kernel void flash_sunk_metal(
                                     float vv;
                                     if (kv_fmt == 2u) {
                                         uchar raw = ((device const uchar *)values)[vb];
-                                        vv = fs_fp8_f4(uchar4(raw)).x;
+                                        vv = kv_fp8_f4(uchar4(raw)).x;
                                     } else if (kv_fmt == 1u) {
                                         vv = float(((device const bfloat *)values)[vb]);
                                     } else {

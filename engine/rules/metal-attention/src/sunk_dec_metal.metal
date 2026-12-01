@@ -1,8 +1,3 @@
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-
-using namespace metal;
-
 constant uint SD_BK = 32u;
 constant uint SD_D = 128u;
 constant uint SD_PART_STRIDE = SD_D + 4u;
@@ -28,35 +23,6 @@ static inline bfloat4 sd_to_bf16(float4 v) {
     bool4 nonfin = (as_type<uint4>(v) & uint4(0x7F800000u)) == uint4(0x7F800000u);
     float4 clamped = clamp(v, float4(-3.38953139e38f), float4(3.38953139e38f));
     return bfloat4(select(clamped, v, nonfin));
-}
-
-static inline float4 sd_fp8_f4(uchar4 raw) {
-    uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
-    uint2 s = (u & 0x00800080u) << 8u;
-    uint2 m = u & 0x007F007Fu;
-    half4 norm = as_type<half4>(s | ((m << 7u) + 0x20002000u));
-    half4 sub = as_type<half4>(s | 0x40004000u | m) - as_type<half4>(s | 0x40004000u);
-    float4 val = float4(select(norm, sub, abs(norm) < half4(0.015625h)));
-    bool4 is_nan = (raw & uchar4(0x7Fu)) == uchar4(0x7Fu);
-    return select(val, float4(NAN), is_nan);
-}
-
-static inline uint sd_kept_row(
-    uint slot,
-    uint pos,
-    uint kept_mode,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    device const uint *page_table) {
-    if (kept_mode == 0u) {
-        return slot * kept_param + pos;
-    }
-    if (kept_mode == 2u) {
-        return slot * kept_param + (pos % kept_param);
-    }
-    uint pg = page_table[slot * kept_param + (pos >> page_shift)];
-    return (pg << page_shift) | (pos & page_mask);
 }
 
 static inline float4 sd_load_kv4(device const void *src, ulong elem_off, uint kv_bf16) {
@@ -119,11 +85,11 @@ static inline float sd_load_v_scalar(
     uint key,
     uint col,
     uint kv_fmt) {
-    uint kv_row = sd_kept_row(slot, key, kept_mode, kept_param, page_shift, page_mask, page_table);
+    uint kv_row = kv_kept_row(slot, key, kept_mode, kept_param, page_shift, page_mask, page_table);
     ulong elem_off = (ulong(kv_row) * kv_heads + kvh) * SD_D + col;
     if (kv_fmt == 2u) {
         uchar raw = ((device const uchar *)src)[elem_off];
-        return sd_fp8_f4(uchar4(raw)).x;
+        return kv_fp8_f4(uchar4(raw)).x;
     }
     if (kv_fmt == 1u) {
         return float(((device const bfloat *)src)[elem_off]);
@@ -252,33 +218,9 @@ static inline bool sd_stage_kv(
         for (uint t = t0; t < SD_BK; t += STEP) {
             ulong2 out8 = ulong2(0ul);
             if (t < live) {
-                uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
+                uint kv_row = kv_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
                 ulong off = (ulong(kv_row) * kv_heads + kvh) * SD_D + d8;
-                if (kv_fmt == 2u) {
-                    device const uchar *p = (device const uchar *)src + off;
-                    uchar4 r0 = *(device const uchar4 *)p;
-                    uchar4 r1 = *(device const uchar4 *)(p + 4u);
-                    float4 f0 = sd_fp8_f4(r0);
-                    float4 f1 = sd_fp8_f4(r1);
-                    if constexpr (CHECK_V) {
-                        odd = odd
-                            || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
-                            || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
-                        f0 *= 0.25f;
-                        f1 *= 0.25f;
-                    }
-                    out8 = ulong2(as_type<ulong>(sd_to_bf16(f0)), as_type<ulong>(sd_to_bf16(f1)));
-                } else {
-                    out8 = *(device const ulong2 *)((device const bfloat *)src + off);
-                    if constexpr (CHECK_V) {
-                        float4 f0 = float4(as_type<bfloat4>(out8.x));
-                        float4 f1 = float4(as_type<bfloat4>(out8.y));
-                        odd = odd
-                            || any((as_type<uint4>(f0) & uint4(0x7F800000u)) == uint4(0x7F800000u))
-                            || any((as_type<uint4>(f1) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                        out8 = ulong2(as_type<ulong>(sd_to_bf16(f0 * 0.25f)), as_type<ulong>(sd_to_bf16(f1 * 0.25f)));
-                    }
-                }
+                out8 = kv_load8_bf16<CHECK_V>(src, off, kv_fmt, odd);
             }
             *(threadgroup ulong2 *)(&dst[t][d8]) = out8;
         }
@@ -290,7 +232,7 @@ static inline bool sd_stage_kv(
     for (uint t = t0; t < SD_BK; t += NSG) {
         bfloat4 v = bfloat4(0.0bf);
         if (t < live) {
-            uint kv_row = sd_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
+            uint kv_row = kv_kept_row(slot, k0 + t, kept_mode, kept_param, page_shift, page_mask, page_table);
             ulong base = ulong(kv_row) * kv_heads + kvh;
             float4 raw = *(device const float4 *)((device const float *)src + base * SD_D + d);
             if constexpr (CHECK_V) {

@@ -24,7 +24,7 @@ const WIDE: usize = 128;
 const SMEM: usize = BLOCK * (2 * 2 * WIDE + 2 * REL_DIM + 5 * 4) + 1280 * 4 + 1024 * 2 + 8 * 4;
 /// bf16 tiles run four times the f32 rate.
 const SPEEDUP: f64 = 4.0;
-const SOURCE: &str = include_str!("sunk_metal.metal");
+const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("sunk_metal.metal"));
 
 /// `FlashSunk` at width 128, optionally fusing `rel_proj`.
 #[derive(Clone, Copy, Debug, Kernel)]
