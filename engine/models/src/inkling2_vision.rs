@@ -1,11 +1,11 @@
 //! Inkling-2 ViT tower with CLS, RoPE, and merger.
 
 use crate::keys::{At, Keys};
-use crate::shared::{Dense, part};
+use crate::shared::{Dense, VitBlock, affine_ln, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Model, Norm,
-    Pairs, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
+    Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
 };
 
 /// Merged spatial-block visual tokens output per vision launch.
@@ -145,44 +145,20 @@ impl VisionConfig {
     }
 }
 
-#[derive(Weights)]
 struct VitLayer<D: Dense> {
-    #[shape(Hidden)]
-    ln1: Norm,
-    #[shape(Hidden)]
-    ln1_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    q: D,
-    #[shape(Hidden)]
-    q_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    k: D,
-    #[shape(Hidden)]
-    k_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    v: D,
-    #[shape(Hidden)]
-    v_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    o: D,
-    #[shape(Hidden)]
-    o_bias: Vector,
-    #[shape(Hidden)]
+    core: VitBlock<D>,
     ls1: Vector,
-    #[shape(Hidden)]
-    ln2: Norm,
-    #[shape(Hidden)]
-    ln2_bias: Vector,
-    #[shape(Hidden, Ffn)]
-    fc1: D,
-    #[shape(Ffn)]
-    fc1_bias: Vector,
-    #[shape(Ffn, Hidden)]
-    fc2: D,
-    #[shape(Hidden)]
-    fc2_bias: Vector,
-    #[shape(Hidden)]
     ls2: Vector,
+}
+
+impl<D: Dense> Weights for VitLayer<D> {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        Self {
+            core: VitBlock::<D>::declare(m, path, shape),
+            ls1: part(m, path, "ls1", &[Hidden.into()]),
+            ls2: part(m, path, "ls2", &[Hidden.into()]),
+        }
+    }
 }
 
 struct VitWeights<D: Dense> {
@@ -228,10 +204,6 @@ impl<D: Dense> VitWeights<D> {
                 .then(|| part(m, &mut p, "proj_out_bias", &[OUT_HIDDEN.into()])),
         }
     }
-}
-
-fn affine_ln(x: &Tensor, w: &Norm, b: &Vector, eps: f32) -> Tensor {
-    x.center().rms_norm(w, eps).add_vector(b)
 }
 
 fn opt_bias(x: Tensor, b: Option<&Vector>) -> Tensor {
@@ -295,7 +267,8 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
     let f_shape = vec![TOKENS.into(), Hidden.into()];
     let lin = |t: &Tensor, mat: &D, bias: &Vector| mat.apply(t).add_vector(bias);
 
-    for blk in &w.layers {
+    for layer in &w.layers {
+        let blk = &layer.core;
         let [attn] = m.composite(Composite::Attention, || {
             let h = affine_ln(&x, &blk.ln1, &blk.ln1_bias, c.eps);
             let q = lin(&h, &blk.q, &blk.q_bias)
@@ -308,13 +281,13 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
             let o = m
                 .attend_packed(false, scale, [&q, &k, &v], &bounds)
                 .reshape(f_shape.clone());
-            [lin(&o, &blk.o, &blk.o_bias).mul_vector(&blk.ls1)]
+            [lin(&o, &blk.o, &blk.o_bias).mul_vector(&layer.ls1)]
         });
         x = x.add(&attn);
         let [mlp] = m.composite(Composite::Mlp, || {
             let h = affine_ln(&x, &blk.ln2, &blk.ln2_bias, c.eps);
             let inner = lin(&h, &blk.fc1, &blk.fc1_bias).act(Act::Gelu);
-            [lin(&inner, &blk.fc2, &blk.fc2_bias).mul_vector(&blk.ls2)]
+            [lin(&inner, &blk.fc2, &blk.fc2_bias).mul_vector(&layer.ls2)]
         });
         x = x.add(&mlp);
     }
