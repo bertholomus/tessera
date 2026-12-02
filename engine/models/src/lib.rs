@@ -11,6 +11,7 @@ pub mod gemma4;
 pub mod glm53_vision;
 pub mod hy4;
 pub mod inkling2;
+pub mod inkling2_vision;
 pub mod keys;
 pub mod kimi_k31;
 pub mod mla;
