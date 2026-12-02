@@ -6,13 +6,23 @@ mod inkling2_test;
 use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_routed, streamed};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
+use crate::{DecoderVision, LoadedVision, Overrides, VisionKind};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Offer, Slice, Stored};
-use tessera_engine::Filed;
 use tessera_engine::inkling2::{Coded, Config, Plain, program, stepper};
+use tessera_engine::inkling2_vision::{SENTINEL, VisionConfig, vision_program};
+use tessera_engine::{Filed, Linear};
+
+const DEFAULT_IMAGE_TOKEN: u32 = 200_054;
+const DEFAULT_MIN_PIXELS: usize = 1_600;
+const DEFAULT_MAX_PIXELS: usize = 4_096 * 1_600;
+const VISION_SIDECARS: [&str; 2] = [
+    "dense/exlr8-extra-vision.safetensors",
+    "exlr8-extra-vision.safetensors",
+];
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -25,14 +35,101 @@ arch!(
     step: step,
     forward: forward,
     part: part,
+    vision: vision,
 );
 
 fn open(dir: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>> {
     Ok(Box::new(Inkling2Offer::new(crate::offer(dir, manifest)?)))
 }
 
+fn vision_offer(
+    dir: &Path,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<Option<crate::family::VisionOffer>> {
+    crate::family::vision_offer(dir, manifest, overrides, &VISION_SIDECARS, SENTINEL)
+}
+
+/// Describes the Inkling-2 vision tower when `model.visual` is present.
+pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
+    let Some(v) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
+        return Ok(None);
+    };
+    crate::family::vision_desc(
+        ask,
+        VisionKind::Inkling2,
+        &VISION_SIDECARS,
+        SENTINEL,
+        (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
+        DEFAULT_IMAGE_TOKEN,
+        (v.patch_size * v.merge_size) as usize,
+        v.pos_grid as usize,
+    )
+}
+
+pub(crate) fn vision_rules(c: &VisionConfig) -> Vec<Rule> {
+    let emb = "model.visual.backbone.embeddings";
+    let mut r: Vec<Rule> = vec![
+        ("class_embed".into(), format!("{emb}.class_embedding")),
+        ("cls_pos".into(), format!("{emb}.cls_position_embedding")),
+        ("patch_proj".into(), format!("{emb}.patch_embedding")),
+        ("pos_embed".into(), format!("{emb}.position_embedding")),
+        ("ln_pre".into(), "model.visual.backbone.ln_pre".into()),
+        (
+            "ln_pre_bias".into(),
+            "model.visual.backbone.ln_pre.bias".into(),
+        ),
+        ("proj_in".into(), "model.visual.proj_in".into()),
+        ("proj_out".into(), "model.visual.proj_out".into()),
+    ];
+    if c.projector_bias {
+        r.push(("proj_in_bias".into(), "model.visual.proj_in.bias".into()));
+        r.push(("proj_out_bias".into(), "model.visual.proj_out.bias".into()));
+    }
+    for l in 0..c.depth {
+        let dst = format!("layers.{l}");
+        let src = format!("model.visual.backbone.layers.{l}");
+        for (k, v) in [
+            ("ln1", "ln_1"),
+            ("q", "self_attn.q_proj"),
+            ("k", "self_attn.k_proj"),
+            ("v", "self_attn.v_proj"),
+            ("o", "self_attn.out_proj"),
+            ("ln2", "ln_2"),
+            ("fc1", "mlp.c_fc"),
+            ("fc2", "mlp.c_proj"),
+        ] {
+            r.push((format!("{dst}.{k}"), format!("{src}.{v}")));
+            r.push((format!("{dst}.{k}_bias"), format!("{src}.{v}.bias")));
+        }
+        r.push((format!("{dst}.ls1"), format!("{src}.ls_1.gamma")));
+        r.push((format!("{dst}.ls2"), format!("{src}.ls_2.gamma")));
+    }
+    r
+}
+
+/// Loads Inkling-2 vision tower weights on the worker thread.
+pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
+    let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
+        .ok_or("missing vision_config in config.json")?;
+    let graph = vision_program::<Linear>(&vcfg);
+    let rules = vision_rules(&vcfg);
+    crate::family::pull_vision(
+        vis,
+        &VISION_SIDECARS,
+        SENTINEL,
+        graph,
+        vcfg.depth,
+        &rules,
+        None,
+    )
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if vision(ask)?.is_some() {
+        cfg.multimodal = true;
+    }
     let offer = open(ask.dir, ask.manifest)?;
     let plain = [program::<Plain>, stepper::<Plain>];
     let [forward, step] = [program::<Coded>, stepper::<Coded>];
@@ -49,7 +146,12 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    if parse_keys(cut.json, |k| VisionConfig::read(k, 1))?.is_some()
+        && vision_offer(&cut.dir, cut.manifest, cut.overrides)?.is_some()
+    {
+        cfg.multimodal = true;
+    }
     let layers = cfg.stack.layers;
     let traces = [stepper::<Plain>, stepper::<Coded>];
     from_opened(cut, cfg, layers, rules, traces, open)

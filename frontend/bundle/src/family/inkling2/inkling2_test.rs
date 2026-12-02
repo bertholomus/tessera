@@ -176,3 +176,64 @@ fn small_rules_resolve() {
         assert_eq!(claims.len(), g.weights.len());
     }
 }
+
+#[test]
+fn vision_rules_resolve() {
+    let vc = VisionConfig::small();
+    let mut slices = Vec::new();
+    let mut push = |name: String, shape: &[usize]| {
+        slices.push(Slice {
+            name,
+            shape: shape.to_vec(),
+            stored: Stored::BF16,
+        });
+    };
+    let (h, f, p, ph, oh, pg) = (
+        vc.hidden as usize,
+        vc.intermediate as usize,
+        vc.patch_dim() as usize,
+        vc.proj_hidden as usize,
+        vc.out_hidden as usize,
+        vc.pos_grid as usize,
+    );
+    let emb = "model.visual.backbone.embeddings";
+    push(format!("{emb}.class_embedding"), &[h]);
+    push(format!("{emb}.cls_position_embedding"), &[h]);
+    push(format!("{emb}.patch_embedding.weight"), &[h, p]);
+    push(format!("{emb}.position_embedding"), &[pg * pg, h]);
+    push("model.visual.backbone.ln_pre.weight".into(), &[h]);
+    push("model.visual.backbone.ln_pre.bias".into(), &[h]);
+    push(
+        "model.visual.proj_in.weight".into(),
+        &[ph, vc.merge_area() as usize * h],
+    );
+    push("model.visual.proj_out.weight".into(), &[oh, ph]);
+    for l in 0..vc.depth {
+        let pfx = format!("model.visual.backbone.layers.{l}");
+        for (name, shape) in [
+            ("ln_1.weight", &[h][..]),
+            ("ln_1.bias", &[h]),
+            ("ln_2.weight", &[h]),
+            ("ln_2.bias", &[h]),
+            ("ls_1.gamma", &[h]),
+            ("ls_2.gamma", &[h]),
+            ("self_attn.q_proj.weight", &[h, h]),
+            ("self_attn.q_proj.bias", &[h]),
+            ("self_attn.k_proj.weight", &[h, h]),
+            ("self_attn.k_proj.bias", &[h]),
+            ("self_attn.v_proj.weight", &[h, h]),
+            ("self_attn.v_proj.bias", &[h]),
+            ("self_attn.out_proj.weight", &[h, h]),
+            ("self_attn.out_proj.bias", &[h]),
+            ("mlp.c_fc.weight", &[f, h]),
+            ("mlp.c_fc.bias", &[f]),
+            ("mlp.c_proj.weight", &[h, f]),
+            ("mlp.c_proj.bias", &[h]),
+        ] {
+            push(format!("{pfx}.{name}"), shape);
+        }
+    }
+    let g = vision_program::<Linear>(&vc);
+    let claims = crate::names::resolve(&g, &slices, &[&vision_rules(&vc)]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
+}

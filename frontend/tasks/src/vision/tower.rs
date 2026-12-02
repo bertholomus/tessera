@@ -2,8 +2,8 @@
 
 use crate::Error;
 use crate::vision::{
-    EncodedImage, MERGE, PATCH, decode_image, encode_image, glm53, pack_vision, resize_lanczos,
-    smart_resize,
+    EncodedImage, MERGE, PATCH, decode_image, encode_image, glm53, inkling2, pack_vision,
+    resize_lanczos, smart_resize,
 };
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderVision, VisionKind};
@@ -24,6 +24,10 @@ enum PackedInputs {
     Hy4(Hy4Packed),
     Glm53(glm53::PackedBatch),
     Qwen35(Vec<EncodedImage>),
+    Inkling2 {
+        images: Vec<inkling2::Prepared>,
+        grid: usize,
+    },
 }
 
 impl PackedInputs {
@@ -43,6 +47,10 @@ impl PackedInputs {
             Self::Qwen35(images) => {
                 let refs: Vec<&EncodedImage> = images.iter().collect();
                 pack_vision(&refs)
+            }
+            Self::Inkling2 { images, grid } => {
+                let refs: Vec<&inkling2::Prepared> = images.iter().collect();
+                inkling2::pack_batch(&refs, grid)
             }
         }
     }
@@ -140,6 +148,7 @@ impl VisionTower {
             VisionKind::Hy4 => "hy4",
             VisionKind::Glm53 => "glm53v",
             VisionKind::Qwen35 => "qwen35",
+            VisionKind::Inkling2 => "inkling2",
         }
     }
 
@@ -151,6 +160,10 @@ impl VisionTower {
             VisionKind::Qwen35 => Some((
                 "<|image_pad|>",
                 "<|vision_start|><|image_pad|><|vision_end|>",
+            )),
+            VisionKind::Inkling2 => Some((
+                "<|unused_200054|>",
+                "<|content_image|><|unused_200054|><|end_message|>",
             )),
         }
     }
@@ -229,6 +242,21 @@ impl VisionTower {
                     &prepped,
                     |p| (p.vit_h / MERGE, p.vit_w / MERGE),
                     |slice| PackedInputs::Qwen35(slice.to_vec()),
+                )?
+            }
+            VisionKind::Inkling2 => {
+                let mut prepped = Vec::with_capacity(raw_images.len());
+                for bytes in raw_images {
+                    prepped.push(inkling2::prepare_bytes(bytes, self.max_merged)?);
+                }
+                let grid = self.pos_grid;
+                self.run_chunks(
+                    &prepped,
+                    |p| (p.vit_h / inkling2::MERGE, p.vit_w / inkling2::MERGE),
+                    |slice| PackedInputs::Inkling2 {
+                        images: slice.to_vec(),
+                        grid,
+                    },
                 )?
             }
         };
