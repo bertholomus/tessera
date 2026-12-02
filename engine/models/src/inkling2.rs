@@ -7,10 +7,10 @@ use crate::shared::{
 use tessera_trace::DimName::*;
 use tessera_trace::hf::EPS;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    PathSeg, Role, Shape, Size, Taps, Tensor, TensorType, Vector,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask,
+    Model, Norm, PathSeg, Port, Role, Shape, Size, Taps, Tensor, TensorType, Vector,
 };
-use tessera_trace::{pick, step_ports, tokens};
+use tessera_trace::{mask_port, pick, step_ports, tokens};
 
 const REL_DIM: DimName = DimName::named("RelDim");
 const REL_WIN: DimName = DimName::named("RelWin");
@@ -57,6 +57,8 @@ pub struct Config {
     pub loop_end: u64,
     pub loop_passes: u64,
     pub gate_rank: u64,
+    /// Exposes `Role::Visual` and `Role::VisualMask` splice ports after `embed_norm`.
+    pub multimodal: bool,
 }
 
 impl Config {
@@ -92,6 +94,7 @@ impl Config {
             loop_end: k.read_or(&at, "loop_config.core_end", 0),
             loop_passes: k.read_or(&at, "loop_config.num_passes", 1),
             gate_rank: k.read_or(&at, "loop_config.gate_rank", 0),
+            multimodal: false,
             stack,
         }
     }
@@ -123,6 +126,7 @@ impl Config {
             loop_end: 18,
             loop_passes: 3,
             gate_rank: 64,
+            multimodal: false,
         }
     }
 
@@ -447,6 +451,8 @@ struct Run<'a, E> {
     w: &'a Inkling2<E>,
     lead: Vec<DimExpr>,
     positions: &'a Tensor,
+    /// Optional visual embeddings and keep mask (`1` text, `0` visual).
+    visual: Option<(&'a Tensor, &'a Tensor)>,
     /// Slots, then each virtual layer's state.
     step: Option<(&'a Tensor, &'a [Virt])>,
 }
@@ -741,10 +747,15 @@ impl<E: ExpertSet> Run<'_, E> {
     fn logits_taps(&self, tokens: &Tensor, taps: &[u64]) -> (Tensor, Option<Tensor>) {
         let (c, w) = (self.c, self.w);
         let mut sink = TapSink::new(taps);
-        let mut h = self
+        let text_h = self
             .m
             .embed(tokens, &w.embed)
             .rms_norm(&w.embed_norm, c.eps);
+        let axis = self.lead.len() as u32;
+        let mut h = match self.visual {
+            Some((embeds, mask)) => text_h.mul(&mask.expand(axis, Hidden)).add(embeds),
+            None => text_h,
+        };
         let mut states = States::default();
         let core = c.core();
         let layers = c.stack.layers as usize;
@@ -798,17 +809,46 @@ impl<E: ExpertSet> Run<'_, E> {
     }
 }
 
+fn vis_ports(lead: &[DimExpr]) -> [Port; 2] {
+    let port = |role, tail: DimExpr| Port {
+        role,
+        ty: TensorType::new(
+            Shape(lead.iter().cloned().chain([tail]).collect()),
+            DType::F32,
+        ),
+    };
+    [
+        port(Role::Visual, Hidden.into()),
+        port(Role::VisualMask, 1u64.into()),
+    ]
+}
+
 /// Whole-sequence forward graph.
 pub fn program<E: ExpertSet>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w = Inkling2::<E>::declare(&m, c);
-    let [tokens, positions] = tokens(&m);
+    let (tokens, positions, vis_pair) = if c.multimodal {
+        let [vp, vm] = vis_ports(&rows([]));
+        let row = |role| Port {
+            role,
+            ty: TensorType::new([Seqs, Context], DType::U32),
+        };
+        let [t, p, v, mask] = m.entry(
+            EntryKind::Forward,
+            [row(Role::Tokens), row(Role::Positions), vp, vm],
+        );
+        (t, p, Some((v, mask)))
+    } else {
+        let [t, p] = tokens(&m);
+        (t, p, None)
+    };
     let run = Run {
         m: &m,
         c,
         w: &w,
         lead: rows([]),
         positions: &positions,
+        visual: vis_pair.as_ref().map(|(v, m)| (v, m)),
         step: None,
     };
     let [logits] = m.composite(Composite::Model, || [run.logits_taps(&tokens, &[]).0]);
@@ -824,7 +864,37 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
     });
     let m = Model::new(dims);
     let w = Inkling2::<E>::declare(&m, c);
-    let ([tokens, positions, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
+    let masked = c.stack.steps == Steps::Masked;
+    let (tokens, positions, slots, vis_pair, allowed) = if c.multimodal {
+        fn u32_row(role: Role) -> Port {
+            Port {
+                role,
+                ty: TensorType::new([Rows], DType::U32),
+            }
+        }
+        let [vp, vm] = vis_ports(&[Rows.into()]);
+        let mut ports = vec![
+            u32_row(Role::Tokens),
+            u32_row(Role::Positions),
+            u32_row(Role::Slots),
+            vp,
+            vm,
+        ];
+        if masked {
+            ports.push(mask_port());
+        }
+        let mut ins = m.entry_many(EntryKind::Step, &ports);
+        let allowed = masked.then(|| ins.pop().expect("mask port"));
+        let mask = ins.pop().expect("vis mask");
+        let vis = ins.pop().expect("vis");
+        let slots = ins.pop().expect("slots");
+        let positions = ins.pop().expect("positions");
+        let tokens = ins.pop().expect("tokens");
+        (tokens, positions, slots, Some((vis, mask)), allowed)
+    } else {
+        let ([t, p, s], a) = step_ports(&m, masked);
+        (t, p, s, None, a)
+    };
     let hist = |width: DimName| {
         let shape = vec![Seqs.into(), SCONV_HIST.into(), width.into()];
         m.kept(TensorType::new(Shape(shape), DType::F32))
@@ -851,6 +921,7 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         w: &w,
         lead: vec![Rows.into()],
         positions: &positions,
+        visual: vis_pair.as_ref().map(|(v, m)| (v, m)),
         step: Some((&slots, &virt)),
     };
     let (logits, taps) = if c.stack.taps.is_empty() {

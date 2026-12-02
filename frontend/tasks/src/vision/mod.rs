@@ -3,6 +3,7 @@
 pub(crate) mod glm53;
 #[cfg(test)]
 mod glm53_test;
+pub(crate) mod inkling2;
 pub mod tower;
 
 use crate::Error;
