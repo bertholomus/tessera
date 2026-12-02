@@ -4,10 +4,9 @@
 mod inkling2_test;
 
 use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_routed, streamed};
-use crate::family::qwen3_vl::{image_token_id_from, pixel_bounds};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
-use crate::{DecoderVision, Loaded, LoadedVision, Overrides, VisionKind, pull_raw};
+use crate::{DecoderVision, LoadedVision, Overrides, VisionKind};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -53,28 +52,19 @@ fn vision_offer(
 
 /// Describes the Inkling-2 vision tower when `model.visual` is present.
 pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
-    let (min_pixels, max_pixels) = pixel_bounds(ask.dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
-    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
+    let Some(v) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
         return Ok(None);
     };
-    let Some((vision_path, _)) = vision_offer(ask.dir, ask.manifest, ask.overrides)? else {
-        return Ok(None);
-    };
-    let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    let max_merged = (max_pixels / (factor * factor).max(1)).max(1);
-    let image_token = image_token_id_from(ask.json, DEFAULT_IMAGE_TOKEN);
-    Ok(Some(DecoderVision {
-        kind: VisionKind::Inkling2,
-        dir: ask.dir.to_path_buf(),
-        vision_path,
-        manifest: ask.manifest.map(str::to_string),
-        json: ask.json.to_string(),
-        pos_grid: vcfg.pos_grid as usize,
-        min_pixels,
-        max_pixels,
-        image_token,
-        max_merged,
-    }))
+    crate::family::vision_desc(
+        ask,
+        VisionKind::Inkling2,
+        &VISION_SIDECARS,
+        SENTINEL,
+        (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
+        DEFAULT_IMAGE_TOKEN,
+        (v.patch_size * v.merge_size) as usize,
+        v.pos_grid as usize,
+    )
 }
 
 pub(crate) fn vision_rules(c: &VisionConfig) -> Vec<Rule> {
@@ -122,22 +112,17 @@ pub(crate) fn vision_rules(c: &VisionConfig) -> Vec<Rule> {
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let mut overrides = Overrides::default();
-    if let Some(path) = &vis.vision_path {
-        overrides.set_vision_path(path.clone());
-    }
-    let (_, offer) = vision_offer(&vis.dir, vis.manifest.as_deref(), &overrides)?
-        .ok_or("missing Inkling-2 vision weights in checkpoint")?;
     let graph = vision_program::<Linear>(&vcfg);
     let rules = vision_rules(&vcfg);
-    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
-    let weights = raw.into_iter().map(Loaded::into_weight).collect();
-    Ok(LoadedVision {
+    crate::family::pull_vision(
+        vis,
+        &VISION_SIDECARS,
+        SENTINEL,
         graph,
-        weights,
-        pins,
-        newline: None,
-    })
+        vcfg.depth,
+        &rules,
+        None,
+    )
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
