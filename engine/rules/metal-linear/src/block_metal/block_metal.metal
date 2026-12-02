@@ -274,9 +274,9 @@ static inline void bm_dec_body(
     }
 }
 
-// FP32 MMA decode for 5..=8 rows with split-K.
+// FP32 64-column MMA decode for 3..=8 rows.
 template <uint KIND, uint MT>
-static inline void bm_mma_body(
+static inline void bm_mma64_body(
     device const float *x,
     device const uchar *w,
     device float *out,
@@ -286,15 +286,15 @@ static inline void bm_mma_body(
     uint2 tg,
     uint tid,
     threadgroup float xs[8][36],
-    threadgroup float ws[32][36]) {
+    threadgroup float ws[64][36]) {
     constexpr uint BB = bm_block_bytes<KIND>();
-    uint col0_tg = tg.x * 32u;
+    uint col0_tg = tg.x * 64u;
     if (col0_tg >= n) return;
 
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint wc = tid >> 2u;
-    uint wsub = tid & 3u;
+    uint wc = tid >> 1u;
+    uint hblk = tid & 1u;
     uint xr = tid >> 4u;
     uint xc = (tid & 15u) << 1u;
     uint nblk = k >> 5u;
@@ -306,7 +306,8 @@ static inline void bm_mma_body(
     bool w_ok = (wcol < n);
     device const uchar *wp = w + ulong(w_ok ? wcol : (n - 1u)) * row_bytes;
 
-    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint blk = b0; blk < b1; blk++) {
         if (blk > b0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -317,37 +318,60 @@ static inline void bm_mma_body(
         *(threadgroup float2 *)(&xs[xr][xc]) = xv;
 
         if (w_ok) {
-            float sc;
-            half4 wa, wb;
-            bm_decode8<KIND>(wp + ulong(blk) * ulong(BB), wsub, sc, wa, wb);
-            *(threadgroup float4 *)(&ws[wc][wsub * 8u]) = float4(wa) * sc;
-            *(threadgroup float4 *)(&ws[wc][wsub * 8u + 4u]) = float4(wb) * sc;
-        } else {
-            *(threadgroup float4 *)(&ws[wc][wsub * 8u]) = float4(0.0f);
-            *(threadgroup float4 *)(&ws[wc][wsub * 8u + 4u]) = float4(0.0f);
+            device const uchar *b = wp + ulong(blk) * ulong(BB);
+            if constexpr (KIND == BM_Q4_0) {
+                float sc = float(*(device const half *)b);
+                ushort2 r0 = *(device const packed_ushort2 *)(b + 2u + hblk * 8u);
+                ushort2 r1 = *(device const packed_ushort2 *)(b + 6u + hblk * 8u);
+                half4 la, lb, ha, hb;
+                bm_q4_unpack8(r0, r1, la, lb, ha, hb);
+                uint lo_off = hblk * 8u;
+                uint hi_off = 16u + hblk * 8u;
+                *(threadgroup float4 *)(&ws[wc][lo_off]) = float4(la) * sc;
+                *(threadgroup float4 *)(&ws[wc][lo_off + 4u]) = float4(lb) * sc;
+                *(threadgroup float4 *)(&ws[wc][hi_off]) = float4(ha) * sc;
+                *(threadgroup float4 *)(&ws[wc][hi_off + 4u]) = float4(hb) * sc;
+            } else {
+                float sc0, sc1;
+                half4 wa0, wb0, wa1, wb1;
+                uint sub0 = hblk * 2u;
+                bm_decode8<KIND>(b, sub0, sc0, wa0, wb0);
+                bm_decode8<KIND>(b, sub0 + 1u, sc1, wa1, wb1);
+                uint off = hblk * 16u;
+                *(threadgroup float4 *)(&ws[wc][off]) = float4(wa0) * sc0;
+                *(threadgroup float4 *)(&ws[wc][off + 4u]) = float4(wb0) * sc0;
+                *(threadgroup float4 *)(&ws[wc][off + 8u]) = float4(wa1) * sc1;
+                *(threadgroup float4 *)(&ws[wc][off + 12u]) = float4(wb1) * sc1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
-            simdgroup_float8x8 ta, tb;
+            simdgroup_float8x8 ta, tb0, tb1;
             simdgroup_load(ta, &xs[0][kk], 36u);
-            simdgroup_load(tb, &ws[sg * 8u][kk], 36u, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc, ta, tb, acc);
+            simdgroup_load(tb0, &ws[sg * 16u][kk], 36u, ulong2(0, 0), true);
+            simdgroup_load(tb1, &ws[sg * 16u + 8u][kk], 36u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, ta, tb0, acc0);
+            simdgroup_multiply_accumulate(acc1, ta, tb1, acc1);
         }
     }
 
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(acc, &ws[sg * 8u][0], 36u);
+    simdgroup_store(acc0, &ws[sg * 16u][0], 36u);
+    simdgroup_store(acc1, &ws[sg * 16u + 8u][0], 36u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     uint c_lane = lane & 7u;
     uint r_base = lane >> 3u;
-    uint c_out = col0_tg + sg * 8u + c_lane;
     device float *dst = out + ulong(tg.y) * ulong(MT) * ulong(n);
-    if (c_out < n) {
-        if (r_base < MT) dst[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base][c_lane];
-        if (r_base + 4u < MT) dst[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base + 4u][c_lane];
+    for (uint t = 0u; t < 2u; t++) {
+        uint c_out = col0_tg + sg * 16u + t * 8u + c_lane;
+        uint wr = sg * 16u + t * 8u;
+        if (c_out < n) {
+            if (r_base < MT) dst[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[wr + r_base][c_lane];
+            if (r_base + 4u < MT) dst[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[wr + r_base + 4u][c_lane];
+        }
     }
 }
 
@@ -394,8 +418,8 @@ kernel void NAME( \
     uint tid [[thread_index_in_threadgroup]]) { \
     (void)m; \
     threadgroup float xs[8][36]; \
-    threadgroup float ws[32][36]; \
-    bm_mma_body<KIND, MT>(x, w, out, n, k, ks, tg, tid, xs, ws); \
+    threadgroup float ws[64][36]; \
+    bm_mma64_body<KIND, MT>(x, w, out, n, k, ks, tg, tid, xs, ws); \
 }
 
 #define BM_FORM(PRE, KIND, NC1) \
@@ -403,6 +427,8 @@ kernel void NAME( \
     BM_DEF(PRE##_m2, KIND, 2u, 4u) \
     BM_DEF(PRE##_m3, KIND, 3u, 4u) \
     BM_DEF(PRE##_m4, KIND, 4u, 4u) \
+    BM_DEF_MMA(PRE##_mma3, KIND, 3u) \
+    BM_DEF_MMA(PRE##_mma4, KIND, 4u) \
     BM_DEF_MMA(PRE##_m5, KIND, 5u) \
     BM_DEF_MMA(PRE##_m6, KIND, 6u) \
     BM_DEF_MMA(PRE##_m7, KIND, 7u) \
@@ -414,7 +440,3 @@ BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u)
 BM_DEF(bm_q4_0_m1_c2, BM_Q4_0, 1u, 2u)
 BM_FORM(bm_q4_0, BM_Q4_0, 8u)
-BM_DEF(bm_q4_0_w5, BM_Q4_0, 5u, 2u)
-BM_DEF(bm_q4_0_w6, BM_Q4_0, 6u, 2u)
-BM_DEF(bm_q4_0_w7, BM_Q4_0, 7u, 2u)
-BM_DEF(bm_q4_0_w8, BM_Q4_0, 8u, 2u)
