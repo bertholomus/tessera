@@ -62,3 +62,37 @@ fn hy4_tp2_parity() {
         assert!(diff < 1e-4, "{mode:?} diff={diff:.3e}");
     }
 }
+
+#[test]
+fn hy4_full_tp4_sharding() {
+    let g = stepper::<RotatedLatent>(&Config::hy4_full(1, 2048));
+    for (name, mode) in [("EP", MoeShard::Ep), ("TP", MoeShard::Tp)] {
+        let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, mode).unwrap();
+        let split = |f: &dyn Fn(&str) -> bool| {
+            sh.graph
+                .weights
+                .iter()
+                .filter(|w| w.ty.placement != Placement::Replicated && f(&PathSeg::dotted(&w.path)))
+                .count()
+        };
+        assert_eq!(
+            split(&|p| p.contains("dsa.") && p.contains(".o")),
+            78,
+            "{name}"
+        );
+        assert_eq!(split(&|p| p.contains("dense.")), 3, "{name}");
+        assert_eq!(live_all_reduces(&sh.graph), 156, "{name}");
+    }
+    let small = program::<PlainLatent>(&Config::hy4_full_small());
+    let w = weights(&small, &mut Noise(774));
+    let toks = Tensor::u32(vec![1, 8], vec![1, 4, 2, 7, 5, 3, 6, 2]);
+    let pos = Tensor::u32(vec![1, 8], (0..8).collect());
+    let want = run(&small, &w, 0, &[toks.clone(), pos.clone()]).unwrap();
+    let parts = Parts::even(4);
+    for mode in [MoeShard::Ep, MoeShard::Tp] {
+        let sh = shard_mode(&small, &parts, &|_, _, _, _| true, mode).unwrap();
+        let got = run_parts(&sh.graph, &w, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(diff < 1e-4, "hy4_full {mode:?} diff={diff:.3e}");
+    }
+}

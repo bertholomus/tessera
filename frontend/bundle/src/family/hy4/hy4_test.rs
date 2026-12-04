@@ -240,3 +240,65 @@ fn vision_path_override_validated() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn parses_hy4_full_config() {
+    use tessera_checkpoint::{Slice, Stored};
+    let json = r#"{
+        "model_type": "hy_v4_vl",
+        "architectures": ["HYV4VLForConditionalGeneration"],
+        "vocab_size": 32, "hidden_size": 256, "num_hidden_layers": 3,
+        "num_attention_heads": 4, "v_head_dim": 8, "qk_nope_head_dim": 4,
+        "qk_rope_head_dim": 4, "q_lora_rank": 8, "kv_lora_rank": 8,
+        "intermediate_size": 256, "moe_intermediate_size": 128,
+        "n_routed_experts": 4, "num_experts_per_tok": 2,
+        "routed_scaling_factor": 2.827, "swiglu_limit": 10.0,
+        "first_k_dense_replace": 1, "hc_mult": 4, "hc_eps": 1e-6,
+        "hc_magnitude": 2.0, "rms_norm_eps": 1e-5,
+        "hidden_act": "silu", "attention_bias": false,
+        "index_n_heads": 2, "index_head_dim": 8, "index_topk": 4,
+        "indexer_types": ["full", "full", "shared"],
+        "rope_parameters": { "rope_theta": 10000000, "mrope_section": [12, 10, 10] }
+    }"#;
+    assert_eq!(crate::arch::spot(json).unwrap().name, "hy4");
+    let cfg = parse_config(json, [2, 16]).unwrap();
+    assert!(!cfg.latent_moe && !cfg.post_proj_norm && !cfg.post_fc2_norm);
+    let g = program::<RotatedLatent>(&cfg);
+    let r = rules(&cfg, true);
+    let slices: Vec<Slice> = g
+        .weights
+        .iter()
+        .map(|w| {
+            let p = tessera_engine::PathSeg::dotted(&w.path);
+            let (_, stem) = r
+                .iter()
+                .find(|(k, _)| *k == p)
+                .unwrap_or_else(|| panic!("{p}"));
+            let bare = [
+                "bias",
+                ".su",
+                ".sv",
+                "signs_in",
+                "signs_out",
+                "hc_base",
+                "hc_scale",
+                "sink_param",
+            ];
+            let name = if bare.iter().any(|b| stem.ends_with(b)) {
+                stem.clone()
+            } else {
+                format!("{stem}.weight")
+            };
+            let ax = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+            Slice {
+                name,
+                shape: w.ty.shape.0.iter().map(ax).collect(),
+                stored: Stored::F32,
+            }
+        })
+        .collect();
+    assert_eq!(
+        crate::names::resolve(&g, &slices, &[&r]).unwrap().len(),
+        g.weights.len()
+    );
+}

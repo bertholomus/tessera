@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use tessera_engine::Linear;
 use tessera_engine::hy4::{
-    Config, KflyMeldConfig, KflyMeldMode, PlainLatent, RotatedLatent, VisionConfig, program,
-    stepper, vision_program,
+    Config, IndexKind, KflyMeldConfig, KflyMeldMode, PlainLatent, RotatedLatent, VisionConfig,
+    program, stepper, vision_program,
 };
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
@@ -24,7 +24,12 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 arch!(
     "hy4",
     [
+        Spot::Type("hy_v4"),
+        Spot::Type("hy_v4_vl"),
         Spot::Type("hy_v4_flash"),
+        Spot::Class("HYV4ForCausalLM"),
+        Spot::Class("HYV4ForConditionalGeneration"),
+        Spot::Class("HYV4VLForConditionalGeneration"),
         Spot::Class("HYV4FlashForCausalLM"),
         Spot::Class("HYV4FlashForConditionalGeneration"),
     ],
@@ -41,7 +46,11 @@ const MLP: [(&str, &str); 3] = [
     ("down", "down_proj"),
 ];
 
-const VISION_SIDECARS: [&str; 2] = ["dense/vision-bf16.safetensors", "vision-bf16.safetensors"];
+const VISION_SIDECARS: [&str; 3] = [
+    "dense/exlr8-extra-vit.safetensors",
+    "dense/vision-bf16.safetensors",
+    "vision-bf16.safetensors",
+];
 const VISION_PATCH: &str = "vit.embeddings.patch_embedding.weight";
 
 fn vision_offer(
@@ -173,7 +182,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             ));
         }
     }
-    let (mut di, mut si, mut mi) = (0usize, 0usize, 0usize);
+    let (mut di, mut si, mut mi, mut ii) = (0usize, 0usize, 0usize, 0usize);
     for l in 0..c.stack.layers as usize {
         let at = format!("model.layers.{l}");
         push_rules(
@@ -216,40 +225,66 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             si += 1;
             p
         } else {
-            if c.index.is_some() {
-                const IDX: &str = "q_proj=query_projection head_w=head_weight_projection tk_proj=token_key_projection tk_norm=token_key_norm kv_proj=key_value_projection kg_proj=key_gate_projection ape=intra_group_ape k_norm=key_norm";
-                push_rules(
-                    &mut rules,
-                    &format!("indexers.{di}"),
-                    &format!("{at}.self_attn.compressed_indexer"),
-                    IDX,
-                );
+            match &c.index {
+                Some(IndexKind::Compressed(_)) => {
+                    const IDX: &str = "q_proj=query_projection head_w=head_weight_projection tk_proj=token_key_projection tk_norm=token_key_norm kv_proj=key_value_projection kg_proj=key_gate_projection ape=intra_group_ape k_norm=key_norm";
+                    push_rules(
+                        &mut rules,
+                        &format!("indexers.{di}"),
+                        &format!("{at}.self_attn.compressed_indexer"),
+                        IDX,
+                    );
+                }
+                Some(IndexKind::Standard(s)) if s.full_layers[l] => {
+                    const STD_IDX: &str =
+                        "wq=wq_b wk=wk k_norm=k_norm k_bias=k_norm.bias weights=weights_proj";
+                    push_rules(
+                        &mut rules,
+                        &format!("indexers.{ii}"),
+                        &format!("{at}.self_attn.indexer"),
+                        STD_IDX,
+                    );
+                    ii += 1;
+                }
+                _ => {}
             }
             let p = format!("dsa.{di}");
             di += 1;
             p
         };
         rules.push((format!("{ap}.input_norm"), format!("{at}.input_layernorm")));
-        const ATTN: &str = "q_a=q_a_proj q_norm=q_a_layernorm q_b=q_b_proj kv_a=kv_a_proj_with_mqa kv_norm=kv_a_layernorm kv_b=kv_b_proj linear_gate o=o_proj post_proj_norm sinks=learnable_sink_param";
+        const ATTN: &str = "q_a=q_a_proj q_norm=q_a_layernorm q_b=q_b_proj kv_a=kv_a_proj_with_mqa kv_norm=kv_a_layernorm kv_b=kv_b_proj linear_gate o=o_proj sinks=learnable_sink_param";
         push_rules(&mut rules, &ap, &format!("{at}.self_attn"), ATTN);
+        if c.post_proj_norm {
+            rules.push((
+                format!("{ap}.post_proj_norm"),
+                format!("{at}.self_attn.post_proj_norm"),
+            ));
+        }
         if (l as u64) < c.dense_layers {
             let dp = format!("dense.{l}");
             rules.push((
                 format!("{dp}.post_attn_norm"),
                 format!("{at}.post_attention_layernorm"),
             ));
-            rules.push((
-                format!("{dp}.post_fc2_norm"),
-                format!("{at}.mlp.post_fc2_norm"),
-            ));
+            if c.post_fc2_norm {
+                rules.push((
+                    format!("{dp}.post_fc2_norm"),
+                    format!("{at}.mlp.post_fc2_norm"),
+                ));
+            }
             for (f, s) in MLP {
                 rules.push((format!("{dp}.mlp.{f}"), format!("{at}.mlp.{s}")));
             }
         } else {
             let mp = format!("moe.{mi}");
             mi += 1;
-            const MOE_HEAD: &str = "post_attn_norm=post_attention_layernorm router=mlp.gate router_bias=mlp.gate.e_score_correction_bias routed_down=mlp.routed_expert_down_proj routed_up=mlp.routed_expert_up_proj combine_norm=mlp.combine_output_norm";
-            push_rules(&mut rules, &mp, &at, MOE_HEAD);
+            const MOE_BASE: &str = "post_attn_norm=post_attention_layernorm router=mlp.gate router_bias=mlp.gate.e_score_correction_bias";
+            push_rules(&mut rules, &mp, &at, MOE_BASE);
+            if c.latent_moe {
+                const MOE_LATENT: &str = "routed_down=mlp.routed_expert_down_proj routed_up=mlp.routed_expert_up_proj combine_norm=mlp.combine_output_norm";
+                push_rules(&mut rules, &mp, &at, MOE_LATENT);
+            }
             push_routed_mlp(
                 &mut rules,
                 (&format!("{mp}.shared"), &format!("{at}.mlp.shared_experts")),

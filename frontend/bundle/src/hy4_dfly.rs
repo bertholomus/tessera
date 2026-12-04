@@ -15,7 +15,11 @@ use tessera_engine::{Graph, PathSeg, Pins, Steps, Tensor, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const DFLY_SIDECARS: [&str; 2] = ["dense/exlr8-dfly.safetensors", "exlr8-dfly.safetensors"];
+const DFLY_SIDECARS: [&str; 3] = [
+    "dense/exlr8-extra-dfly.safetensors",
+    "dense/exlr8-dfly.safetensors",
+    "exlr8-dfly.safetensors",
+];
 
 /// Loaded Hy4-flash target paired with its built-in DFly2 drafter.
 pub struct Hy4Dfly {
@@ -58,7 +62,7 @@ pub fn is_dfly(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> boo
 }
 
 /// Weight-name rules mapping `hy4::dfly::stepper` to `model.dfly_layers.*`.
-pub fn rules(layers: u64) -> Vec<Rule> {
+pub fn rules(layers: u64, post_proj_norm: bool) -> Vec<Rule> {
     let mut r = vec![
         ("embed".into(), "model.embed_tokens".into()),
         ("head".into(), "lm_head".into()),
@@ -112,7 +116,6 @@ pub fn rules(layers: u64) -> Vec<Rule> {
             ("kv_b", "self_attn.kv_b_proj"),
             ("linear_gate", "self_attn.linear_gate"),
             ("o", "self_attn.o_proj"),
-            ("post_proj_norm", "self_attn.post_proj_norm"),
             ("sinks", "self_attn.learnable_sink_param"),
             ("post_attn_norm", "post_attention_layernorm"),
             ("mlp.gate", "mlp.gate_proj"),
@@ -120,6 +123,12 @@ pub fn rules(layers: u64) -> Vec<Rule> {
             ("mlp.down", "mlp.down_proj"),
         ] {
             r.push((format!("{p}.{dst}"), format!("{s}.{src}")));
+        }
+        if post_proj_norm {
+            r.push((
+                format!("{p}.post_proj_norm"),
+                format!("{s}.self_attn.post_proj_norm"),
+            ));
         }
     }
     r.push((
@@ -266,7 +275,7 @@ pub fn load(
     .map_err(|e| crate::names::context(e, "target", None))?;
 
     let graph = stepper(&dcfg);
-    let mut all_rules = rules(dcfg.layers);
+    let mut all_rules = rules(dcfg.layers, dcfg.post_proj_norm);
     all_rules.extend_from_slice(user);
     let pins = {
         let combined = Overlay::new(draft_offer.as_ref(), target_offer.as_ref());

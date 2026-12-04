@@ -149,3 +149,22 @@ fn swa_ring_matches_forward() {
         want
     );
 }
+
+#[test]
+fn hy4_full_step_parity() {
+    let cfg = Config::hy4_full_small();
+    let step = stepper::<PlainLatent>(&cfg);
+    let w = weights(&program::<PlainLatent>(&cfg), &mut Noise(77));
+    let seq: Vec<u32> = (0..12).map(|i| ((i * 7 + 3) % 31) as u32).collect();
+    let want = fwd_argmax(&cfg, &w, &seq);
+    let rows: Vec<Row> = seq
+        .iter()
+        .enumerate()
+        .map(|(p, &t)| row(0, t, p as u32))
+        .collect();
+    let mut eng = open_target(&step, &w, 16, &host_settings());
+    assert_eq!(eng.step(&rows[..6]).unwrap(), want[..6]);
+    for t in 6..seq.len() {
+        assert_eq!(eng.step(&rows[t..t + 1]).unwrap()[0], want[t]);
+    }
+}
