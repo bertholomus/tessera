@@ -120,7 +120,7 @@ fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
 fn post_reads(s: &Coded, reads: &mut Vec<f64>) {
     if s.post == 1 {
         reads.push((4 * s.n) as f64);
-    } else if s.post == 2 || s.post == 4 {
+    } else if matches!(s.post, 2 | 4 | 7) {
         reads.push((4 * s.rows * s.n) as f64);
     }
 }
@@ -324,7 +324,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         step.read(1),
         step.read(2),
         read(s.turned, 3),
-        read(matches!(s.post, 1 | 2 | 4), 4),
+        read(matches!(s.post, 1 | 2 | 4 | 7), 4),
         step.out(),
         Arg::count(s.rows),
         Arg::count(s.n),
@@ -482,7 +482,7 @@ fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
         threads: 32,
     };
     let sv = step.read(if s.turned { 2 } else { 0 });
-    let post = matches!(s.post, 1 | 2 | 4);
+    let post = matches!(s.post, 1 | 2 | 4 | 7);
     let extra = step.read(if post { 2 + usize::from(s.turned) } else { 0 });
     let args = vec![
         step.read(0),
@@ -518,7 +518,7 @@ fn split_drafts(
     if site.turned {
         red_reads.push(Read::Node(reads[4]));
     }
-    if matches!(site.post, 1 | 2 | 4) {
+    if matches!(site.post, 1 | 2 | 4 | 7) {
         red_reads.push(Read::Node(reads[5]));
     }
     let reduce = RocmPickReduce {
@@ -640,7 +640,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if site.turned {
             pf_reads.push(Read::Node(reads[4]));
         }
-        if matches!(site.post, 1 | 2 | 4) {
+        if matches!(site.post, 1 | 2 | 4 | 7) {
             pf_reads.push(Read::Node(reads[5]));
         }
         return Some(vec![

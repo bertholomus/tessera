@@ -2,7 +2,7 @@
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
+    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
     Select, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_lower::form::{Load as Stored, Pins, named};
@@ -549,4 +549,113 @@ fn keeps_kept_view_roots() {
     check_kept_view_ancestor(false, 1);
     // Non-view root beneath kept Expand rejects the cover.
     check_kept_view_ancestor(true, 0);
+}
+
+fn propose_mock_capped(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, reads) = Coded::find_capped(tree, at, 128)?;
+    Some(vec![Draft::new(
+        MockCoded { site },
+        reads,
+        site.rows * site.n,
+    )])
+}
+
+#[test]
+fn clamp_swiglu_posts() {
+    for post_want in [6u32, 7] {
+        let mut g = build_graph(false, false);
+        let (x_exp, ids, w0) = (NodeId(5), NodeId(1), NodeId(2));
+        let (k_ty, o_ty, p_ty) = (
+            g.nodes[5].ty.clone(),
+            g.nodes[8].ty.clone(),
+            g.nodes[6].ty.clone(),
+        );
+        let w1d = tensor_ty(DType::F32, vec![8u64.into(), 128u64.into()]);
+        for name in ["su", "sv"] {
+            g.weights.push(Weight {
+                path: vec![tessera_graph::PathSeg::Field(name.into())],
+                ty: w1d.clone(),
+            });
+        }
+        let rot = |g: &mut Graph, n, ty: TensorType| {
+            push_node(
+                g,
+                Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
+                vec![n],
+                ty,
+            )
+        };
+        let mul = |g: &mut Graph, a, b, ty: TensorType| {
+            push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![a, b], ty)
+        };
+        let gather = |g: &mut Graph, a, ty: TensorType| {
+            push_node(g, Op::Select(Select::Gather), vec![a, ids], ty)
+        };
+        let (su, sv) = (
+            push_node(&mut g, Op::Weight(2), vec![], w1d.clone()),
+            push_node(&mut g, Op::Weight(3), vec![], w1d),
+        );
+        let su_p = gather(&mut g, su, k_ty.clone());
+        let xs = mul(&mut g, x_exp, su_p, k_ty.clone());
+        let xr = rot(&mut g, xs, k_ty);
+        let w_pick = gather(&mut g, w0, p_ty);
+        let mm = push_node(&mut g, Op::Matmul, vec![xr, w_pick], o_ty.clone());
+        let yr = rot(&mut g, mm, o_ty.clone());
+        let sv_p = gather(&mut g, sv, o_ty.clone());
+        let c = mul(&mut g, yr, sv_p, o_ty.clone());
+        let mut hi = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Min(7.0)])),
+            vec![c],
+            o_ty.clone(),
+        );
+        let out = if post_want == 6 {
+            push_node(&mut g, Op::Row(Row(vec![Stage::Max(-7.0)])), vec![hi], o_ty)
+        } else {
+            g.entries[0].inputs.push(Port {
+                role: Role::Logits,
+                ty: o_ty.clone(),
+            });
+            let ext = push_node(
+                &mut g,
+                Op::Input { entry: 0, port: 2 },
+                vec![],
+                o_ty.clone(),
+            );
+            hi = push_node(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                vec![hi],
+                o_ty.clone(),
+            );
+            mul(&mut g, hi, ext, o_ty)
+        };
+        g.entries[0].outputs = vec![Output {
+            role: Role::Logits,
+            node: out,
+        }];
+        let f = named("trellis_k4_pmcgx").unwrap();
+        let dev = Device::default()
+            .pinned(Pins::default().pin("w0", f))
+            .adding(Rule::made(
+                "mock_coded",
+                "coded_expand_test",
+                propose_mock_capped as ProposeFn,
+            ))
+            .adding(Rule::made(
+                "mock_view",
+                "coded_expand_test",
+                propose_mock_view as ProposeFn,
+            ));
+        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+        assert_eq!(
+            plan.steps.len(),
+            1,
+            "steps: {:?}",
+            plan.steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+    }
 }

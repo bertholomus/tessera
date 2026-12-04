@@ -57,6 +57,23 @@ fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
     Some((node.args[0], node.args[1]))
 }
 
+fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let outer = tree.node(at);
+    let inner_n = *outer.args.first()?;
+    if tree.root(inner_n) {
+        return None;
+    }
+    let (hi, lo) = match (outer.term.clone(), tree.node(inner_n).term.clone()) {
+        (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
+        | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo))) => (hi, lo),
+        _ => return None,
+    };
+    if !(hi > 0.0 && hi.is_finite()) || (lo + hi).abs() > 1e-5 {
+        return None;
+    }
+    Some((*tree.node(inner_n).args.first()?, hi))
+}
+
 fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     let Term::Stage(Stage::Scale(cap)) = tree.node(at).term else {
         return None;
@@ -247,7 +264,7 @@ impl Coded {
         Self::find_with(tree, at, block, false)
     }
 
-    /// Like `find`, also fusing tanh softcaps and softcapped SwiGLU joins.
+    /// Like `find`, also fusing softcap and clamp SwiGLU post-ops.
     pub fn find_capped(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
         Self::find_with(tree, at, block, true)
     }
@@ -267,11 +284,13 @@ impl Coded {
             return Some((site, vec![x, codes, ids]));
         }
         if softcap
-            && let Some((inner, cap)) = match_softcap(tree, at)
+            && let Some((inner, cap, post)) = match_softcap(tree, at)
+                .map(|(i, c)| (i, c, 3))
+                .or_else(|| match_clamp(tree, at).map(|(i, c)| (i, c, 6)))
             && !tree.root(inner)
             && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
         {
-            site.post = 3;
+            site.post = post;
             site.cap = cap;
             return Some((site, reads));
         }
@@ -304,7 +323,18 @@ impl Coded {
             // A gated product scales by whole rows.
             let gated = tree.inner(cand, &silu).filter(|i| !tree.root(i[0]));
             let (inner, post, cap) = match gated {
-                Some(&[inner]) => (inner, 2, 0.0),
+                Some(&[mid]) => {
+                    if softcap
+                        && let Term::Stage(Stage::Min(cap)) = tree.node(mid).term
+                        && cap.is_finite()
+                        && let Some(&inner) = tree.node(mid).args.first()
+                        && !tree.root(inner)
+                    {
+                        (inner, 7, cap)
+                    } else {
+                        (mid, 2, 0.0)
+                    }
+                }
                 _ if softcap => match match_softcap_swiglu(tree, cand) {
                     Some((inner, cap)) => (inner, 4, cap),
                     None => (cand, 1, 0.0),
@@ -314,7 +344,7 @@ impl Coded {
             let Some((mut site, mut reads)) = Self::rotated(tree, inner, block) else {
                 continue;
             };
-            let want = if post == 2 || post == 4 {
+            let want = if matches!(post, 2 | 4 | 7) {
                 site.rows * site.n
             } else {
                 site.n
@@ -360,7 +390,7 @@ impl Coded {
             step.read(2),
             read(self.turned, 3),
             read(self.turned, 4),
-            read(matches!(self.post, 1 | 2 | 4), 5),
+            read(matches!(self.post, 1 | 2 | 4 | 7), 5),
             step.out(),
             Arg::count(self.rows),
             Arg::count(self.n),
@@ -388,7 +418,7 @@ impl Coded {
         }
         match self.post {
             1 => reads.push((elem(self.o_bf16) * self.n) as f64),
-            2 | 4 => reads.push((elem(self.o_bf16) * out) as f64),
+            2 | 4 | 7 => reads.push((elem(self.o_bf16) * out) as f64),
             _ => {}
         }
         let mut load = Load {
