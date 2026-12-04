@@ -168,3 +168,55 @@ fn hy4_full_step_parity() {
         assert_eq!(eng.step(&rows[t..t + 1]).unwrap()[0], want[t]);
     }
 }
+
+#[test]
+fn int4_kept_headless() {
+    use tessera_engine::{Recipe, Settings, form};
+    use tessera_graph::{DimName::*, MoeShard, Parts, shard_mode};
+    use tessera_lower::{Cache, Compute, Device, Pins, Platform, Wants, kept};
+
+    let g = stepper::<PlainLatent>(&Config::hy4_full(4, 1_048_576));
+    let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+        .unwrap()
+        .graph;
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let r = Recipe {
+        compute: Compute::Bf16,
+        pins: Pins::default().kept(form::named("int4").unwrap()),
+        kept: kept::named("paged").unwrap(),
+        kept_rows: Some(1_048_576),
+        ..Default::default()
+    };
+    let dev = Device::stored(plat, &Settings::default()).unwrap().with(&r);
+    let mut cache = Cache::default();
+    let s1 = [
+        (Seqs, 4),
+        (Rows, 1),
+        (Context, 1),
+        (Picks, 1),
+        (Segments, 1),
+    ];
+    let p1 = cache.lower(&sh, 0, &s1, &dev).unwrap();
+    let s32 = [
+        (Seqs, 4),
+        (Rows, 32),
+        (Context, 32),
+        (Picks, 0),
+        (Segments, 1),
+    ];
+    let p32 = cache
+        .wanting(&sh, 0, Wants::NONE, &s32, &[Context, Segments], &dev)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(p1.kept.len(), p32.kept.len());
+    for (a, b) in p1.kept.iter().zip(p32.kept.iter()) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.offset, b.1.offset);
+        assert_eq!(a.1.form.name(), b.1.form.name());
+    }
+    assert_eq!(
+        p1.buffers[p1.kept[0].1.buffer as usize],
+        p32.buffers[p32.kept[0].1.buffer as usize]
+    );
+}
