@@ -3,7 +3,7 @@
 use super::Rotated;
 use crate::form::Load as Stored;
 use crate::tree::{T, Term, Tree};
-use crate::{Arg, Launch, Load, Shape, Step};
+use crate::{Arg, Launch, Load, Read, Shape, Step};
 use tessera_graph::{Act, Op, Select, Stage, View};
 
 /// Each output row multiplies by the coded matrix it picks.
@@ -20,7 +20,7 @@ pub struct Coded {
     pub first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
-    /// Post op: `1` vec, `2` SwiGLU, `3/4` cap, `5` ReLU^2.
+    /// Post op: 1..4/7 gated/cap, 5 ReLU^2, 6 clamp.
     pub post: u32,
     /// Softcap ceiling when `post` is `3` or `4`.
     pub cap: f32,
@@ -360,6 +360,25 @@ impl Coded {
         None
     }
 
+    /// Whether this post-op reads an extra tensor (`reads[5]`).
+    pub fn has_extra(self) -> bool {
+        matches!(self.post, 1 | 2 | 4 | 7)
+    }
+
+    /// Reads for a prefill prep draft and its consumer draft.
+    pub fn prep_pf_reads(self, reads: &[T]) -> [Vec<Read>; 2] {
+        let mut prep = vec![Read::Node(reads[0]), Read::Draft(0)];
+        let mut pf = vec![Read::Draft(1), Read::Node(reads[1]), Read::Draft(0)];
+        if self.turned {
+            prep.push(Read::Node(reads[3]));
+            pf.push(Read::Node(reads[4]));
+        }
+        if self.has_extra() {
+            pf.push(Read::Node(reads[5]));
+        }
+        [prep, pf]
+    }
+
     /// Whether `input` may be stored as `form`.
     pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
@@ -390,7 +409,7 @@ impl Coded {
             step.read(2),
             read(self.turned, 3),
             read(self.turned, 4),
-            read(matches!(self.post, 1 | 2 | 4 | 7), 5),
+            read(self.has_extra(), 5),
             step.out(),
             Arg::count(self.rows),
             Arg::count(self.n),
