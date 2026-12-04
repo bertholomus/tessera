@@ -95,4 +95,18 @@ fn hy4_full_tp4_sharding() {
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(diff < 1e-4, "hy4_full {mode:?} diff={diff:.3e}");
     }
+    let mut rot_cfg = Config::hy4_full_small();
+    rot_cfg.stack.hidden = 128;
+    rot_cfg.stack.ffn = 128;
+    rot_cfg.routed_hidden = 128;
+    rot_cfg.dense_ffn = 128;
+    let rot = program::<RotatedLatent>(&rot_cfg);
+    let rw = weights(&rot, &mut Noise(775));
+    let rwant = run(&rot, &rw, 0, &[toks.clone(), pos.clone()]).unwrap();
+    for mode in [MoeShard::Ep, MoeShard::Tp] {
+        let sh = shard_mode(&rot, &parts, &|_, _, _, _| true, mode).unwrap();
+        let got = run_parts(&sh.graph, &rw, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), rwant[0].floats().unwrap());
+        assert!(diff < 1e-3, "hy4_full rotated {mode:?} diff={diff:.3e}");
+    }
 }

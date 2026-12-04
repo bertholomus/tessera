@@ -113,7 +113,7 @@ impl LatentExperts for RotatedLatent {
         let [g, u] = clamp_swiglu(g, u, limit);
         let inner = g.act(Act::Silu).mul(&u);
         let out = turn(&inner, &self.ex_down, &self.ex_down_su, &self.ex_down_sv);
-        out.mix(picks, gates).mul_vector(&self.signs_out)
+        out.mul_vector(&self.signs_out).mix(picks, gates)
     }
 }
 
