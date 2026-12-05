@@ -36,22 +36,6 @@ pub enum IndexKind {
     Standard(StandardIndex),
 }
 
-impl IndexKind {
-    pub fn is_full(&self, layer: usize) -> bool {
-        match self {
-            Self::Compressed(_) => true,
-            Self::Standard(s) => s.full_layers.get(layer).copied().unwrap_or(false),
-        }
-    }
-
-    pub fn full_count(&self) -> usize {
-        match self {
-            Self::Compressed(_) => 0,
-            Self::Standard(s) => s.full_layers.iter().filter(|&&f| f).count(),
-        }
-    }
-}
-
 pub(super) fn read_standard(k: &mut Keys, at: &At, layers: u64) -> Option<IndexKind> {
     let heads: u64 = k.read_or(at, "index_n_heads", 0);
     if heads == 0 {
