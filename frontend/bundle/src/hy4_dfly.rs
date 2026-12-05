@@ -1,6 +1,6 @@
 //! Built-in Hy4-flash 0.85B DFly2 speculative bundle loader.
 
-use crate::arch::parse_keys;
+use crate::arch::{parse_keys, push_rules};
 use crate::dflash::Overlay;
 use crate::family::hy4::parse_config;
 use crate::names::Rule;
@@ -66,64 +66,25 @@ pub fn rules(layers: u64, post_proj_norm: bool) -> Vec<Rule> {
     let mut r = vec![
         ("embed".into(), "model.embed_tokens".into()),
         ("head".into(), "lm_head".into()),
-        (
-            "mtp_enorm".into(),
-            "model.dfly_layers.mtp_fusion.enorm".into(),
-        ),
-        (
-            "mtp_hnorm".into(),
-            "model.dfly_layers.mtp_fusion.hnorm".into(),
-        ),
-        (
-            "mtp_eh_proj".into(),
-            "model.dfly_layers.mtp_fusion.eh_proj".into(),
-        ),
-        (
-            "mtp_gate".into(),
-            "model.dfly_layers.mtp_fusion.gate".into(),
-        ),
         ("final_norm".into(), "model.dfly_layers.final_norm".into()),
-        (
-            "hc_hidden_norm".into(),
-            "model.dfly_layers.hidden_correction.hidden_norm".into(),
-        ),
-        (
-            "hc_embed_norm".into(),
-            "model.dfly_layers.hidden_correction.embed_norm".into(),
-        ),
-        (
-            "hc_gate".into(),
-            "model.dfly_layers.hidden_correction.gate_proj".into(),
-        ),
-        (
-            "hc_up".into(),
-            "model.dfly_layers.hidden_correction.up_proj".into(),
-        ),
-        (
-            "hc_down".into(),
-            "model.dfly_layers.hidden_correction.down_proj".into(),
-        ),
     ];
+    for (dst, src) in [
+        ("mtp_enorm", "mtp_fusion.enorm"),
+        ("mtp_hnorm", "mtp_fusion.hnorm"),
+        ("mtp_eh_proj", "mtp_fusion.eh_proj"),
+        ("mtp_gate", "mtp_fusion.gate"),
+        ("hc_hidden_norm", "hidden_correction.hidden_norm"),
+        ("hc_embed_norm", "hidden_correction.embed_norm"),
+        ("hc_gate", "hidden_correction.gate_proj"),
+        ("hc_up", "hidden_correction.up_proj"),
+        ("hc_down", "hidden_correction.down_proj"),
+    ] {
+        r.push((dst.into(), format!("model.dfly_layers.{src}")));
+    }
+    const LAYER: &str = "input_norm=input_layernorm q_a=self_attn.q_a_proj q_norm=self_attn.q_a_layernorm q_b=self_attn.q_b_proj kv_a=self_attn.kv_a_proj_with_mqa kv_norm=self_attn.kv_a_layernorm kv_b=self_attn.kv_b_proj linear_gate=self_attn.linear_gate o=self_attn.o_proj sinks=self_attn.learnable_sink_param post_attn_norm=post_attention_layernorm mlp.gate=mlp.gate_proj mlp.up=mlp.up_proj mlp.down=mlp.down_proj";
     for l in 0..layers {
         let (p, s) = (format!("layers.{l}"), format!("model.dfly_layers.{l}"));
-        for (dst, src) in [
-            ("input_norm", "input_layernorm"),
-            ("q_a", "self_attn.q_a_proj"),
-            ("q_norm", "self_attn.q_a_layernorm"),
-            ("q_b", "self_attn.q_b_proj"),
-            ("kv_a", "self_attn.kv_a_proj_with_mqa"),
-            ("kv_norm", "self_attn.kv_a_layernorm"),
-            ("kv_b", "self_attn.kv_b_proj"),
-            ("linear_gate", "self_attn.linear_gate"),
-            ("o", "self_attn.o_proj"),
-            ("sinks", "self_attn.learnable_sink_param"),
-            ("post_attn_norm", "post_attention_layernorm"),
-            ("mlp.gate", "mlp.gate_proj"),
-            ("mlp.up", "mlp.up_proj"),
-            ("mlp.down", "mlp.down_proj"),
-        ] {
-            r.push((format!("{p}.{dst}"), format!("{s}.{src}")));
-        }
+        push_rules(&mut r, &p, &s, LAYER);
         if post_proj_norm {
             r.push((
                 format!("{p}.post_proj_norm"),
@@ -131,30 +92,19 @@ pub fn rules(layers: u64, post_proj_norm: bool) -> Vec<Rule> {
             ));
         }
     }
-    r.push((
-        "kfly_ad.hid_norm".into(),
-        "model.dfly_layers.kfly_adapter.hid_norm".into(),
-    ));
-    r.push((
-        "kfly_ad.hid_gate".into(),
-        "model.dfly_layers.kfly_adapter.hid_gate".into(),
-    ));
-    r.push((
-        "kfly_ad.hid_up".into(),
-        "model.dfly_layers.kfly_adapter.hid_up".into(),
-    ));
-    r.push((
-        "kfly_ad.hid_down".into(),
-        "model.dfly_layers.kfly_adapter.hid_down".into(),
-    ));
+    push_rules(
+        &mut r,
+        "kfly_ad",
+        "model.dfly_layers.kfly_adapter",
+        "hid_norm hid_gate hid_up hid_down",
+    );
     for l in 0..layers {
-        let (p, s) = (
-            format!("kfly_ad_kv.{l}"),
-            format!("model.dfly_layers.kfly_adapter.kv.{l}"),
+        push_rules(
+            &mut r,
+            &format!("kfly_ad_kv.{l}"),
+            &format!("model.dfly_layers.kfly_adapter.kv.{l}"),
+            "norm gate up down",
         );
-        for name in ["norm", "gate", "up", "down"] {
-            r.push((format!("{p}.{name}"), format!("{s}.{name}")));
-        }
     }
     r
 }
@@ -164,25 +114,23 @@ fn select_mxfp8(path: &[PathSeg]) -> bool {
     else {
         return false;
     };
-    if first == "embed" || first == "kfly_ad" || first == "kfly_ad_kv" {
-        return false;
-    }
-    matches!(
-        last.as_str(),
-        "q_a"
-            | "q_b"
-            | "kv_a"
-            | "linear_gate"
-            | "o"
-            | "gate"
-            | "up"
-            | "down"
-            | "mtp_eh_proj"
-            | "hc_gate"
-            | "hc_up"
-            | "hc_down"
-            | "head"
-    )
+    !matches!(first.as_str(), "embed" | "kfly_ad" | "kfly_ad_kv")
+        && matches!(
+            last.as_str(),
+            "q_a"
+                | "q_b"
+                | "kv_a"
+                | "linear_gate"
+                | "o"
+                | "gate"
+                | "up"
+                | "down"
+                | "mtp_eh_proj"
+                | "hc_gate"
+                | "hc_up"
+                | "hc_down"
+                | "head"
+        )
 }
 
 fn is_sink(path: &[PathSeg]) -> bool {

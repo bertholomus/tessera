@@ -110,3 +110,56 @@ fn hy4_full_tp4_sharding() {
         assert!(diff < 1e-3, "hy4_full rotated {mode:?} diff={diff:.3e}");
     }
 }
+
+#[test]
+fn int4_kept_headless() {
+    use tessera_graph::DimName::*;
+    use tessera_lower::{Cache, Compute, Device, Pins, Platform, Recipe, Wants, kept};
+    use tessera_rules as _;
+
+    let g = stepper::<PlainLatent>(&Config::hy4_full(4, 1_048_576));
+    let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+        .unwrap()
+        .graph;
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let r = Recipe {
+        compute: Compute::Bf16,
+        pins: Pins::default().kept(tessera_lower::form::named("int4").unwrap()),
+        kept: kept::named("paged").unwrap(),
+        kept_rows: Some(1_048_576),
+        ..Default::default()
+    };
+    let dev = Device::stored(plat, &Default::default()).unwrap().with(&r);
+    let mut cache = Cache::default();
+    let s1 = [
+        (Seqs, 4),
+        (Rows, 1),
+        (Context, 1),
+        (Picks, 1),
+        (Segments, 1),
+    ];
+    let p1 = cache.lower(&sh, 0, &s1, &dev).unwrap();
+    let s32 = [
+        (Seqs, 4),
+        (Rows, 32),
+        (Context, 32),
+        (Picks, 0),
+        (Segments, 1),
+    ];
+    let p32 = cache
+        .wanting(&sh, 0, Wants::NONE, &s32, &[Context, Segments], &dev)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(p1.kept.len(), p32.kept.len());
+    for (a, b) in p1.kept.iter().zip(p32.kept.iter()) {
+        assert_eq!(
+            (a.0, a.1.offset, a.1.form.name()),
+            (b.0, b.1.offset, b.1.form.name())
+        );
+    }
+    assert_eq!(
+        p1.buffers[p1.kept[0].1.buffer as usize],
+        p32.buffers[p32.kept[0].1.buffer as usize]
+    );
+}
