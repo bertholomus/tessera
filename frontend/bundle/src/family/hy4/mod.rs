@@ -9,13 +9,11 @@ use crate::arch::{
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
 use crate::{DecoderVision, LoadedVision, Weights};
-use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::error::Error;
 use tessera_engine::Linear;
 use tessera_engine::hy4::{
     Config, IndexKind, KflyMeldConfig, KflyMeldMode, PlainLatent, RotatedLatent, VisionConfig,
-    program, stepper, vision_program,
+    parse_engram_plan, pcg64_odd_multipliers, program, stepper, vision_program,
 };
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
@@ -40,12 +38,6 @@ arch!(
     vision: vision,
 );
 
-const MLP: [(&str, &str); 3] = [
-    ("gate", "gate_proj"),
-    ("up", "up_proj"),
-    ("down", "down_proj"),
-];
-
 const VISION_SIDECARS: [&str; 3] = [
     "dense/exlr8-extra-vit.safetensors",
     "dense/vision-bf16.safetensors",
@@ -53,31 +45,20 @@ const VISION_SIDECARS: [&str; 3] = [
 ];
 const VISION_PATCH: &str = "vit.embeddings.patch_embedding.weight";
 
-fn vision_offer(
-    dir: &std::path::Path,
-    manifest: Option<&str>,
-    overrides: &crate::Overrides,
+fn vis(
+    d: &std::path::Path,
+    m: Option<&str>,
+    o: &crate::Overrides,
 ) -> Result<Option<crate::family::VisionOffer>> {
-    crate::family::vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)
+    crate::family::vision_offer(d, m, o, &VISION_SIDECARS, VISION_PATCH)
 }
 
 use super::read_kfly_sidecar;
 use tessera_checkpoint::OfferOverlay;
 
-fn read_kfly_meld_sidecar(
-    dir: &std::path::Path,
-) -> Result<Option<(KflyMeldConfig, Box<dyn tessera_checkpoint::Offer>)>> {
-    let Some((mode_str, tap_layers, _, offer)) = read_kfly_sidecar(dir, "25,29,33,37,41")? else {
-        return Ok(None);
-    };
-    let mode = KflyMeldMode::parse(&mode_str)
-        .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
-    Ok(Some((KflyMeldConfig { mode, tap_layers }, offer)))
-}
-
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    if is_step && vision_offer(ask.dir, ask.manifest, ask.overrides)?.is_some() {
+    if is_step && vis(ask.dir, ask.manifest, ask.overrides)?.is_some() {
         cfg.multimodal = true;
     }
     let fns = [
@@ -88,13 +69,14 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     ];
     if is_step
         && !ask.taps.is_empty()
-        && let Some((kcfg, koffer)) = read_kfly_meld_sidecar(ask.dir)?
+        && let Some((mode_str, tap_layers, _, koffer)) =
+            read_kfly_sidecar(ask.dir, "25,29,33,37,41")?
     {
-        cfg.kfly_meld = Some(kcfg);
-        let merged: Box<dyn tessera_checkpoint::Offer> = Box::new(OfferOverlay::new(
-            koffer,
-            crate::offer(ask.dir, ask.manifest)?,
-        ));
+        let mode = KflyMeldMode::parse(&mode_str)
+            .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
+        cfg.kfly_meld = Some(KflyMeldConfig { mode, tap_layers });
+        let base = crate::offer(ask.dir, ask.manifest)?;
+        let merged: Box<dyn tessera_checkpoint::Offer> = Box::new(OfferOverlay::new(koffer, base));
         return streamed(merged, ask, is_step, cfg, |c| &mut c.stack, rules, fns);
     }
     open_streamed(ask, is_step, cfg, |c| &mut c.stack, rules, fns)
@@ -110,17 +92,12 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
-    if vision_offer(&cut.dir, cut.manifest, cut.overrides)?.is_some() {
+    if vis(&cut.dir, cut.manifest, cut.overrides)?.is_some() {
         cfg.multimodal = true;
     }
     let layers = cfg.stack.layers;
-    from_streamed(
-        cut,
-        cfg,
-        layers,
-        rules,
-        [stepper::<PlainLatent>, stepper::<RotatedLatent>],
-    )
+    let fns = [stepper::<PlainLatent>, stepper::<RotatedLatent>];
+    from_streamed(cut, cfg, layers, rules, fns)
 }
 
 pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
@@ -132,10 +109,13 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     let mut rules = vec![
         ("embed".into(), "model.embed_tokens".into()),
         ("norm".into(), "model.norm".into()),
-        ("hc_head.fn_w".into(), "model.hc_head.hc_head_fn".into()),
-        ("hc_head.base".into(), "model.hc_head.hc_head_base".into()),
-        ("hc_head.scale".into(), "model.hc_head.hc_head_scale".into()),
     ];
+    push_rules(
+        &mut rules,
+        "hc_head",
+        "model.hc_head",
+        "fn_w=hc_head_fn base=hc_head_base scale=hc_head_scale",
+    );
     if !c.tied {
         rules.push(("head".into(), "lm_head".into()));
     }
@@ -247,17 +227,28 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                     format!("{at}.mlp.post_fc2_norm"),
                 ));
             }
-            for (f, s) in MLP {
-                rules.push((format!("{dp}.mlp.{f}"), format!("{at}.mlp.{s}")));
-            }
+            push_rules(
+                &mut rules,
+                &format!("{dp}.mlp"),
+                &format!("{at}.mlp"),
+                "gate=gate_proj up=up_proj down=down_proj",
+            );
         } else {
             let mp = format!("moe.{mi}");
             mi += 1;
-            const MOE_BASE: &str = "post_attn_norm=post_attention_layernorm router=mlp.gate router_bias=mlp.gate.e_score_correction_bias";
-            push_rules(&mut rules, &mp, &at, MOE_BASE);
+            push_rules(
+                &mut rules,
+                &mp,
+                &at,
+                "post_attn_norm=post_attention_layernorm router=mlp.gate router_bias=mlp.gate.e_score_correction_bias",
+            );
             if c.latent_moe {
-                const MOE_LATENT: &str = "routed_down=mlp.routed_expert_down_proj routed_up=mlp.routed_expert_up_proj combine_norm=mlp.combine_output_norm";
-                push_rules(&mut rules, &mp, &at, MOE_LATENT);
+                push_rules(
+                    &mut rules,
+                    &mp,
+                    &at,
+                    "routed_down=mlp.routed_expert_down_proj routed_up=mlp.routed_expert_up_proj combine_norm=mlp.combine_output_norm",
+                );
             }
             push_routed_mlp(
                 &mut rules,
@@ -270,137 +261,27 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     rules
 }
 
-/// Exact NumPy `SeedSequence` + `PCG64` (XSL-RR) odd hash multipliers.
-pub(crate) fn pcg64_odd_multipliers(seed: u64, count: usize, vocab_size: i64) -> Vec<i64> {
-    fn hashmix(mut value: u32, hash_const: &mut u32) -> u32 {
-        value ^= *hash_const;
-        *hash_const = hash_const.wrapping_mul(0x931e_8875);
-        value = value.wrapping_mul(*hash_const);
-        value ^ (value >> 16)
-    }
-    fn mix(x: u32, y: u32) -> u32 {
-        let r = 0xca01_f9dd_u32
-            .wrapping_mul(x)
-            .wrapping_sub(0x4973_f715_u32.wrapping_mul(y));
-        r ^ (r >> 16)
-    }
-    let ent = [seed as u32, (seed >> 32) as u32];
-    let n_ent = if ent[1] != 0 { 2 } else { 1 };
-    let mut pool = [0u32; 4];
-    let mut hc = 0x43b0_d7e5_u32;
-    for (i, slot) in pool.iter_mut().enumerate() {
-        *slot = hashmix(if i < n_ent { ent[i] } else { 0 }, &mut hc);
-    }
-    for i in 0..4 {
-        for j in 0..4 {
-            if i != j {
-                let mixed = hashmix(pool[i], &mut hc);
-                pool[j] = mix(pool[j], mixed);
-            }
-        }
-    }
-    let mut words = [0u32; 8];
-    let mut hc2 = 0x8b51_f9dd_u32;
-    for (i, w) in words.iter_mut().enumerate() {
-        let mut v = pool[i % 4] ^ hc2;
-        hc2 = hc2.wrapping_mul(0x58f3_8ded);
-        v = v.wrapping_mul(hc2);
-        *w = v ^ (v >> 16);
-    }
-    let w64 = |k: usize| u64::from(words[2 * k]) | (u64::from(words[2 * k + 1]) << 32);
-    let init_state = (u128::from(w64(0)) << 64) | u128::from(w64(1));
-    let init_seq = (u128::from(w64(2)) << 64) | u128::from(w64(3));
-    const MULT: u128 = (2_549_297_995_355_413_924_u128 << 64) | 4_865_540_595_714_422_341_u128;
-    let inc = (init_seq << 1) | 1;
-    let mut state = 0u128.wrapping_mul(MULT).wrapping_add(inc);
-    state = state.wrapping_add(init_state);
-    state = state.wrapping_mul(MULT).wrapping_add(inc);
-
-    let mut next_u64 = || -> u64 {
-        state = state.wrapping_mul(MULT).wrapping_add(inc);
-        let x = ((state >> 64) as u64) ^ (state as u64);
-        x.rotate_right((state >> 122) as u32)
-    };
-    let half_bound = (i64::MAX / vocab_size.max(1) / 2).max(1) as u64;
-    let rng = half_bound - 1;
-    let span = u128::from(rng) + 1;
-    let thresh = (0u64.wrapping_sub(rng + 1)) % (rng + 1);
-    (0..count)
-        .map(|_| {
-            let mut m = u128::from(next_u64()) * span;
-            if (m as u64) < rng {
-                while (m as u64) < thresh {
-                    m = u128::from(next_u64()) * span;
-                }
-            }
-            ((m >> 64) as i64) * 2 + 1
-        })
-        .collect()
-}
-
-#[derive(Deserialize)]
-struct EngramMeta {
-    #[serde(default)]
-    engram_layer_ids: Vec<u64>,
-    #[serde(default)]
-    engram_layer_head_vocab_sizes: BTreeMap<String, Vec<Vec<i64>>>,
-    engram_max_ngram_size: Option<usize>,
-    engram_pad_id: Option<i32>,
-    #[serde(default)]
-    engram_seed: u64,
-}
-
 /// Builds the 4-layer on-disk Engram PLE configuration for Hy4-flash.
 pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let cfg = parse_config(ask.json, ask.sizes)?;
     let Some(eng) = &cfg.engram else {
         return Ok(None);
     };
-    let root: serde_json::Value = serde_json::from_str(ask.json)?;
-    let section = root.get("text_config").unwrap_or(&root);
-    let meta: EngramMeta = serde_json::from_value(section.clone())?;
+    let plan = parse_engram_plan(ask.json, eng)?;
     let Weights::Streamed(release) = weights else {
         return Err("Hy4 Engram lookup tables need the open release".into());
     };
-    let row_dim = eng.head_dim as usize;
-    let (stride, mut tables) = (
-        (row_dim + 2).next_multiple_of(128),
-        Vec::with_capacity(eng.layers.len()),
-    );
-    for (&layer_idx, &layer_id) in eng.layers.iter().zip(&meta.engram_layer_ids) {
-        let key = layer_id.to_string();
-        let groups = meta
-            .engram_layer_head_vocab_sizes
-            .get(&key)
-            .ok_or_else(|| format!("missing engram_layer_head_vocab_sizes[{key}]"))?;
-        let vocab_sizes: Vec<i64> = groups.iter().flatten().copied().collect();
-        if vocab_sizes.len() != eng.heads as usize {
-            return Err(format!(
-                "engram layer {layer_id}: {} != {}",
-                vocab_sizes.len(),
-                eng.heads
-            )
-            .into());
-        }
-        let (mut offsets, mut total_rows) = (Vec::with_capacity(vocab_sizes.len()), 0i64);
-        for &v in &vocab_sizes {
-            offsets.push(total_rows);
-            total_rows += v;
-        }
-        let lut_raw = release.i64s(&format!(
-            "model.layers.{layer_idx}.engram_layer.lookup_table"
+    let mut tables = Vec::with_capacity(plan.tables.len());
+    for t in plan.tables {
+        let lut = release.i64s(&format!(
+            "model.layers.{}.engram_layer.lookup_table",
+            t.layer_idx
         ))?;
-        let max_id = lut_raw.iter().copied().max().unwrap_or(0);
-        let token_map: Vec<i32> = lut_raw.into_iter().map(|v| v as i32).collect();
-        let multipliers = pcg64_odd_multipliers(
-            meta.engram_seed + 10_007 * layer_id,
-            meta.engram_max_ngram_size.unwrap_or(3),
-            max_id + 1,
-        );
+        let max_id = lut.iter().copied().max().unwrap_or(0);
         let path = ask
             .dir
-            .join(format!("engram/exlr8-engram-L{layer_idx:03}.bin"));
-        let expect = total_rows as u64 * stride as u64;
+            .join(format!("engram/exlr8-engram-L{:03}.bin", t.layer_idx));
+        let expect = t.total_rows as u64 * plan.stride as u64;
         let got = std::fs::metadata(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
@@ -408,54 +289,39 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             return Err(format!("{}: size {got} != expected {expect}", path.display()).into());
         }
         tables.push(PleTable {
-            shards: vec![PleShard::new(path, 0, total_rows as u64)],
-            format: PleRowFormat::Fp8RowScale { stride },
-            multipliers,
-            offsets,
-            vocab_sizes,
-            token_map: Some(token_map),
+            shards: vec![PleShard::new(path, 0, t.total_rows as u64)],
+            format: PleRowFormat::Fp8RowScale {
+                stride: plan.stride,
+            },
+            multipliers: pcg64_odd_multipliers(
+                plan.seed + 10_007 * t.layer_id,
+                plan.max_ngram,
+                max_id + 1,
+            ),
+            offsets: t.offsets,
+            vocab_sizes: t.vocab_sizes,
+            token_map: Some(lut.into_iter().map(|v| v as i32).collect()),
         });
     }
-
     Ok(Some(PleConfig {
         tables,
-        pad_token: meta.engram_pad_id.unwrap_or(120_002),
+        pad_token: plan.pad_token,
         stop_at_eos: false,
-        row_dim,
+        row_dim: plan.row_dim,
         cache_rows: PleConfig::DEFAULT_CACHE_ROWS,
     }))
-}
-
-fn vision_rules(depth: u64) -> Vec<Rule> {
-    let mut r = Vec::new();
-    const TOP: &str = "patch_proj=embeddings.patch_embedding patch_bias=embeddings.patch_embedding.bias pos_embed=embeddings.position_embedding perceive.norm=perceive.norm perceive.fc1=perceive.proj.0 perceive.fc1_bias=perceive.proj.0.bias perceive.fc2=perceive.proj.2 perceive.fc2_bias=perceive.proj.2.bias";
-    r.extend(TOP.split_whitespace().map(|x| {
-        let (d, s) = x.split_once('=').unwrap();
-        (d.into(), format!("vit.{s}"))
-    }));
-    const VIT: &str = "ln1=input_layernorm ln1_bias=input_layernorm.bias q=self_attn.q_proj q_bias=self_attn.q_proj.bias k=self_attn.k_proj k_bias=self_attn.k_proj.bias v=self_attn.v_proj v_bias=self_attn.v_proj.bias o=self_attn.o_proj o_bias=self_attn.o_proj.bias ln2=post_attention_layernorm ln2_bias=post_attention_layernorm.bias fc1=mlp.dense_h_to_4h fc1_bias=mlp.dense_h_to_4h.bias fc2=mlp.dense_4h_to_h fc2_bias=mlp.dense_4h_to_h.bias";
-    for l in 0..depth {
-        push_rules(
-            &mut r,
-            &format!("layers.{l}"),
-            &format!("vit.layers.{l}"),
-            VIT,
-        );
-    }
-    r
 }
 
 /// Describes the Hy4-flash vision tower when present in the checkpoint.
 pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     const MAX_MERGED: u64 = 4_096;
-    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, MAX_MERGED))? else {
-        return Ok(None);
-    };
-    let Some((vision_path, _)) = vision_offer(ask.dir, ask.manifest, ask.overrides)? else {
+    let (Some(vcfg), Some((vision_path, _))) = (
+        parse_keys(ask.json, |k| VisionConfig::read(k, MAX_MERGED))?,
+        vis(ask.dir, ask.manifest, ask.overrides)?,
+    ) else {
         return Ok(None);
     };
     let root: serde_json::Value = serde_json::from_str(ask.json)?;
-    let image_token = root["image_token_id"].as_u64().unwrap_or(120_120) as u32;
     Ok(Some(DecoderVision {
         kind: "hy4",
         dir: ask.dir.to_path_buf(),
@@ -465,7 +331,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         pos_grid: vcfg.pos_grid() as usize,
         min_pixels: 4_096,
         max_pixels: 4_194_304,
-        image_token,
+        image_token: root["image_token_id"].as_u64().unwrap_or(120_120) as u32,
         max_merged: MAX_MERGED as usize,
     }))
 }
@@ -476,7 +342,19 @@ crate::vision!("hy4", load_vision);
 fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let (graph, rules) = (vision_program::<Linear>(&vcfg), vision_rules(vcfg.depth));
+    let mut rules = Vec::new();
+    const TOP: &str = "patch_proj=embeddings.patch_embedding patch_bias=embeddings.patch_embedding.bias pos_embed=embeddings.position_embedding perceive.norm=perceive.norm perceive.fc1=perceive.proj.0 perceive.fc1_bias=perceive.proj.0.bias perceive.fc2=perceive.proj.2 perceive.fc2_bias=perceive.proj.2.bias";
+    push_rules(&mut rules, "", "vit", TOP);
+    const VIT: &str = "ln1=input_layernorm ln1_bias=input_layernorm.bias q=self_attn.q_proj q_bias=self_attn.q_proj.bias k=self_attn.k_proj k_bias=self_attn.k_proj.bias v=self_attn.v_proj v_bias=self_attn.v_proj.bias o=self_attn.o_proj o_bias=self_attn.o_proj.bias ln2=post_attention_layernorm ln2_bias=post_attention_layernorm.bias fc1=mlp.dense_h_to_4h fc1_bias=mlp.dense_h_to_4h.bias fc2=mlp.dense_4h_to_h fc2_bias=mlp.dense_4h_to_h.bias";
+    for l in 0..vcfg.depth {
+        push_rules(
+            &mut rules,
+            &format!("layers.{l}"),
+            &format!("vit.layers.{l}"),
+            VIT,
+        );
+    }
+    let graph = vision_program::<Linear>(&vcfg);
     let (mut loaded, offer) = crate::family::pull_vision(
         vis,
         &VISION_SIDECARS,

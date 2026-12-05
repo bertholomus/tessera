@@ -16,6 +16,7 @@ pub mod kfly;
 mod moe;
 pub mod vision;
 pub use config::{Config, Engram};
+pub use engram::{parse_engram_plan, pcg64_odd_multipliers};
 pub use indexer::{CompressedIndex, IndexKind, StandardIndex};
 pub use kfly::{KflyMeldConfig, KflyMeldMode};
 pub use moe::{LatentExperts, PlainLatent, RotatedLatent};

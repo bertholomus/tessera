@@ -8,27 +8,27 @@ fn parses_hy4_config() {
         (cfg.stack.vocab, cfg.stack.heads, cfg.swa_heads),
         (120_832, 32, 64)
     );
-    assert_eq!(cfg.swa_pattern, vec![false, false, true, true]);
-    assert_eq!(cfg.swiglu_limit, Some(10.0));
+    assert_eq!(
+        (cfg.swa_pattern, cfg.swiglu_limit),
+        (vec![false, false, true, true], Some(10.0))
+    );
     assert!(crate::arch::find("hy4").is_some());
+    let full = r#"{"model_type":"hy_v4_vl","architectures":["HYV4VLForConditionalGeneration"],"vocab_size":32,"hidden_size":256,"num_hidden_layers":3,"num_attention_heads":4,"v_head_dim":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"q_lora_rank":8,"kv_lora_rank":8,"intermediate_size":256,"moe_intermediate_size":128,"n_routed_experts":4,"num_experts_per_tok":2,"routed_scaling_factor":2.827,"swiglu_limit":10.0,"first_k_dense_replace":1,"hc_mult":4,"hc_eps":1e-6,"hc_magnitude":2.0,"rms_norm_eps":1e-5,"hidden_act":"silu","attention_bias":false,"index_n_heads":2,"index_head_dim":8,"index_topk":4,"indexer_types":["full","full","shared"],"rope_parameters":{"rope_theta":10000000,"mrope_section":[12,10,10]}}"#;
+    assert_eq!(crate::arch::spot(full).unwrap().name, "hy4");
+    let fcfg = parse_config(full, [2, 16]).unwrap();
+    assert!(!fcfg.latent_moe && !fcfg.post_proj_norm && !fcfg.post_fc2_norm);
+    let (g, r) = (program::<RotatedLatent>(&fcfg), rules(&fcfg, true));
+    assert_eq!(
+        crate::names::resolve(&g, &slices_for(&g, &r), &[&r])
+            .unwrap()
+            .len(),
+        g.weights.len()
+    );
 }
 
 fn slices_for(g: &tessera_engine::Graph, r: &[Rule]) -> Vec<tessera_checkpoint::Slice> {
     use tessera_checkpoint::{Slice, Stored};
-    const BARE: [&str; 12] = [
-        "bias",
-        ".su",
-        ".sv",
-        "signs_in",
-        "signs_out",
-        "hc_base",
-        "hc_scale",
-        "sink_param",
-        "intra_group_ape",
-        "pre_gamma",
-        "hc_scales",
-        "lookup_table",
-    ];
+    const BARE: &str = "bias .su .sv signs_in signs_out hc_base hc_scale sink_param intra_group_ape pre_gamma hc_scales lookup_table";
     let ax = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
     let mut out = Vec::new();
     for w in &g.weights {
@@ -49,10 +49,9 @@ fn slices_for(g: &tessera_engine::Graph, r: &[Rule]) -> Vec<tessera_checkpoint::
             }
             continue;
         }
-        let name = if BARE
-            .iter()
-            .any(|b| stem.ends_with(b) || stem.contains("unified_per_hc_scales"))
-        {
+        let bare = BARE.split_whitespace().any(|b| stem.ends_with(b))
+            || stem.contains("unified_per_hc_scales");
+        let name = if bare {
             stem.clone()
         } else {
             format!("{stem}.weight")
@@ -67,34 +66,6 @@ fn slices_for(g: &tessera_engine::Graph, r: &[Rule]) -> Vec<tessera_checkpoint::
 }
 
 #[test]
-fn pcg64_multipliers_match_hy4() {
-    for (id, want) in [
-        (
-            2,
-            [81_853_575_799_317, 39_690_085_502_883, 24_229_915_018_165],
-        ),
-        (
-            12,
-            [19_457_948_045_719, 44_729_556_510_419, 84_779_352_922_315],
-        ),
-        (
-            22,
-            [72_974_230_057_307, 21_530_602_121_221, 55_998_057_243_097],
-        ),
-        (
-            32,
-            [29_128_509_562_787, 16_745_155_128_523, 22_474_588_302_733],
-        ),
-    ] {
-        assert_eq!(
-            pcg64_odd_multipliers(10_007 * id, 3, 92_620),
-            want,
-            "id={id}"
-        );
-    }
-}
-
-#[test]
 fn sparse_rules_resolve() {
     let mut cfg = Config::hy4_small_sparse();
     (cfg.stack.hidden, cfg.stack.ffn, cfg.routed_hidden) = (256, 128, 128);
@@ -104,9 +75,10 @@ fn sparse_rules_resolve() {
         head_dim: 4,
     });
     let (g, r) = (program::<RotatedLatent>(&cfg), rules(&cfg, true));
-    let slices = slices_for(&g, &r);
     assert_eq!(
-        crate::names::resolve(&g, &slices, &[&r]).unwrap().len(),
+        crate::names::resolve(&g, &slices_for(&g, &r), &[&r])
+            .unwrap()
+            .len(),
         g.weights.len()
     );
 }
@@ -130,27 +102,10 @@ fn vision_path_override_validated() {
     let good = write_st("custom-hy4-vis.safetensors", VISION_PATCH);
     let bad = write_st("wrong.safetensors", "other.weight");
     let mut ov = crate::Overrides::default();
-    assert!(vision_offer(&model_dir, None, &ov).unwrap().is_none());
+    assert!(vis(&model_dir, None, &ov).unwrap().is_none());
     ov.set_vision_path(good.clone());
-    assert_eq!(
-        vision_offer(&model_dir, None, &ov).unwrap().unwrap().0,
-        Some(good)
-    );
+    assert_eq!(vis(&model_dir, None, &ov).unwrap().unwrap().0, Some(good));
     ov.set_vision_path(bad);
-    assert!(vision_offer(&model_dir, None, &ov).is_err());
+    assert!(vis(&model_dir, None, &ov).is_err());
     let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn parses_hy4_full_config() {
-    let json = r#"{"model_type":"hy_v4_vl","architectures":["HYV4VLForConditionalGeneration"],"vocab_size":32,"hidden_size":256,"num_hidden_layers":3,"num_attention_heads":4,"v_head_dim":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"q_lora_rank":8,"kv_lora_rank":8,"intermediate_size":256,"moe_intermediate_size":128,"n_routed_experts":4,"num_experts_per_tok":2,"routed_scaling_factor":2.827,"swiglu_limit":10.0,"first_k_dense_replace":1,"hc_mult":4,"hc_eps":1e-6,"hc_magnitude":2.0,"rms_norm_eps":1e-5,"hidden_act":"silu","attention_bias":false,"index_n_heads":2,"index_head_dim":8,"index_topk":4,"indexer_types":["full","full","shared"],"rope_parameters":{"rope_theta":10000000,"mrope_section":[12,10,10]}}"#;
-    assert_eq!(crate::arch::spot(json).unwrap().name, "hy4");
-    let cfg = parse_config(json, [2, 16]).unwrap();
-    assert!(!cfg.latent_moe && !cfg.post_proj_norm && !cfg.post_fc2_norm);
-    let (g, r) = (program::<RotatedLatent>(&cfg), rules(&cfg, true));
-    let slices = slices_for(&g, &r);
-    assert_eq!(
-        crate::names::resolve(&g, &slices, &[&r]).unwrap().len(),
-        g.weights.len()
-    );
 }
