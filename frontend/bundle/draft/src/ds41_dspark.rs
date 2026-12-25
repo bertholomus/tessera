@@ -95,15 +95,19 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         .get("dspark_num_experts_per_tok")
         .and_then(Value::as_u64)
         .unwrap_or(req_u64(h, "num_experts_per_tok")?);
+    let top_or = |key: &str| root.get(key).or_else(|| h.get(key)).and_then(Value::as_u64);
+    let wide_block_size = top_or("dspark_wide_block_size").filter(|&w| w > block_size);
+    let markov_shortlist = top_or("dspark_markov_shortlist").unwrap_or(DEFAULT_SHORTLIST);
     let sz = [vocab, hidden, n_mtp, heads, head_dim, ffn];
     Ok(Config {
         stack: Stack::sized(sz, seqs, context),
         target_hidden: hidden,
         target_layers,
         block_size,
+        wide_block_size,
         noise_token,
         markov_rank,
-        markov_shortlist: opt_u64(h, "dspark_markov_shortlist", DEFAULT_SHORTLIST),
+        markov_shortlist,
         shared_ffn: opt_u64(h, "n_shared_experts", 1) * ffn,
         experts,
         top_k,

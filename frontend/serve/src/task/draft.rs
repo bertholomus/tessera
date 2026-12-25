@@ -597,6 +597,9 @@ pub(super) fn open_dflash(
     if let Some(q) = load.given("--draft-quant") {
         config.set("draft/config.json", "draft_quant", q.into());
     }
+    if let Some(wb) = o.knobs().get("spec", "wide_block").filter(|&w| w > 0) {
+        config.set("config.json", "dspark_wide_block_size", wb.into());
+    }
     if tree_budget > 1 {
         config.enable_tree_verify();
     }

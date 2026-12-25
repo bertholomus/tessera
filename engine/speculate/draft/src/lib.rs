@@ -96,7 +96,23 @@ pub fn run_dflash_chunks<T>(
     jobs: &[T],
     taps: &mut impl ChunkTaps<T>,
 ) -> Result<DraftBatch, tessera_engine_hooks::Error> {
-    let max_rows = draft_ctx.max(drafter.slots() * block);
+    run_dflash_chunks_wide(drafter, (draft_ctx, block), jobs, taps, false)
+}
+
+/// Runs `jobs` in chunks on narrow or wide entry.
+pub fn run_dflash_chunks_wide<T>(
+    drafter: &mut Drafter,
+    (draft_ctx, block): (usize, usize),
+    jobs: &[T],
+    taps: &mut impl ChunkTaps<T>,
+    wide: bool,
+) -> Result<DraftBatch, tessera_engine_hooks::Error> {
+    let entry = if wide && drafter.wide_block().is_some() {
+        3
+    } else {
+        0
+    };
+    let max_rows = draft_ctx.max(drafter.slots() * block.max(drafter.max_block()));
     let mut raw = Vec::with_capacity(jobs.len());
     let mut i = 0;
     while i < jobs.len() {
@@ -116,8 +132,11 @@ pub fn run_dflash_chunks<T>(
                 let tap_jobs: Vec<TapJob<'_>> =
                     jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
                 let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-                let wants = drafter.draft_wants_for_keys(&keys);
-                (drafter.pack_taps_batch(&tap_jobs, wants), keys)
+                let wants = drafter.draft_wants_keys_at(entry, &keys);
+                (
+                    drafter.pack_taps_batch_wide(&tap_jobs, wants, entry == 3),
+                    keys,
+                )
             };
             let packed = {
                 let mut sync = |code| taps.sync_min(code);
@@ -169,12 +188,13 @@ pub fn dflash_sig(d: &Drafter) -> [usize; 11] {
         | (usize::from(d.d2t().is_some()) << 7)
         | (usize::from(has_markov) << 8)
         | (usize::from(has_logits) << 9)
-        | (usize::from(d.has_ctx_pre()) << 10);
+        | (usize::from(d.has_ctx_pre()) << 10)
+        | (usize::from(d.wide_cached()) << 11);
     [
         d.slots(),
         d.context(),
-        d.block(),
-        d.draft_k(),
+        d.block() | (d.wide_block().unwrap_or(0) << 16),
+        d.draft_k() | (d.wide_draft_k().unwrap_or(0) << 16),
         d.sliding_window().unwrap_or(0),
         d.stage_cap(),
         d.tap_width(),
