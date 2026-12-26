@@ -25,6 +25,7 @@ pub struct Config {
     pub noise_token: u32,
     pub markov_rank: u64,
     pub markov_shortlist: u64,
+    pub markov_shift: bool,
     pub shared_ffn: u64,
     pub experts: u64,
     pub top_k: u64,
@@ -56,6 +57,7 @@ impl Config {
             noise_token: 128_799,
             markov_rank: 256,
             markov_shortlist: DEFAULT_SHORTLIST,
+            markov_shift: false,
             shared_ffn: 2304,
             experts: 128,
             top_k: 3,
@@ -88,6 +90,7 @@ impl Config {
             noise_token: (s.vocab - 1) as u32,
             markov_rank: 16,
             markov_shortlist: 16,
+            markov_shift: false,
             shared_ffn: t.shared_ffn,
             experts: t.experts,
             top_k: t.top_k,
@@ -207,6 +210,8 @@ struct DsparkLayer<R: Routed> {
 struct MarkovHead {
     w1: Tensor,
     w2: Tensor,
+    w2_bias: Option<Vector>,
+    w2_bias_rep: Option<Tensor>,
     conf_proj: Linear,
     conf_bias: Vector,
 }
@@ -235,9 +240,16 @@ impl MarkovHead {
     fn declare(m: &Model, c: &Config) -> Self {
         let (r, in_d) = (c.markov_rank, c.stack.hidden + c.markov_rank);
         let proj = pair_wt(m, "confidence_head", "proj", [1u64.into(), in_d.into()]);
+        let shift = c.markov_shift && c.active_shortlist().is_some();
+        let w2_bias =
+            shift.then(|| Vector::of(pair_wt(m, "markov_head", "w2_bias", [Vocab.into()])));
+        let w2_bias_rep =
+            shift.then(|| pair_wt(m, "markov_head", "w2_bias_rep", [Vocab.into(), 1u64.into()]));
         Self {
             w1: pair_wt(m, "markov_head", "markov_w1", [Vocab.into(), r.into()]),
             w2: pair_wt(m, "markov_head", "markov_w2", [Vocab.into(), r.into()]),
+            w2_bias,
+            w2_bias_rep,
             conf_proj: Linear::of(proj),
             conf_bias: Vector::of(pair_wt(m, "confidence_head", "bias", [1u64.into()])),
         }
@@ -290,15 +302,30 @@ impl MarkovHead {
         anchor: &Tensor,
     ) -> [Tensor; 3] {
         let (r, v) = (c.markov_rank, c.stack.vocab);
-        let cands = logits.top_k(k);
-        let (base_vals, cands_f) = (logits.take(&cands), cands.cast(DType::F32));
+        let screen = match &self.w2_bias {
+            Some(b) => logits.add_vector(b),
+            None => logits.clone(),
+        };
+        let cands = screen.top_k(k);
+        let shifted_vals = screen.take(&cands);
+        let cands_f = cands.cast(DType::F32);
+        let cflat = cands.reshape(vec![Picks * (n * k)]);
+        let base_vals = match &self.w2_bias_rep {
+            Some(rep) => {
+                let bias_c = rep
+                    .gather(&cflat)
+                    .reshape(vec![Picks * n, k.into()])
+                    .scale(-1.0);
+                shifted_vals.add(&bias_c)
+            }
+            None => shifted_vals,
+        };
         let pad_mask = cands_f
             .shift(-((v - 1) as f32))
             .max(0.0)
             .min(1.0)
             .scale(-1e30)
             .scale(1e10);
-        let cflat = cands.reshape(vec![Picks * (n * k)]);
         let w2_sub =
             self.w2
                 .gather(&cflat)
@@ -337,7 +364,15 @@ impl MarkovHead {
         };
         let stacked = self.w1.gather(&prev_toks);
         let conf = self.conf(x_pre, &stacked, n);
-        let corrected = logits.add(&stacked.matmul(&Linear::of(self.w2.clone())));
+        let corrected = match &self.w2_bias_rep {
+            Some(rep) => {
+                let neg = Vector::of(rep.reshape(vec![Vocab.into()]).scale(-1.0));
+                screen
+                    .add(&stacked.matmul(&Linear::of(self.w2.clone())))
+                    .add_vector(&neg)
+            }
+            None => logits.add(&stacked.matmul(&Linear::of(self.w2.clone()))),
+        };
         [ids, conf, corrected]
     }
 

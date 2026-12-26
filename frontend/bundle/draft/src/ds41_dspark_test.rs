@@ -22,16 +22,8 @@ fn checkpoint_slices(c: &Config) -> Vec<Slice> {
     let (bf, f32s, st) = (Stored::BF16, Stored::F32, &c.stack);
     let [v, h, hd, nh, ffn] =
         [st.vocab, st.hidden, st.head_dim, st.heads, st.ffn].map(|x| x as usize);
-    let [q, og, or, sf, ex, r, hm] = [
-        c.q_latent,
-        c.o_groups,
-        c.o_rank,
-        c.shared_ffn,
-        c.experts,
-        c.markov_rank,
-        c.hc_mult,
-    ]
-    .map(|x| x as usize);
+    let [q, og, or, sf] = [c.q_latent, c.o_groups, c.o_rank, c.shared_ffn].map(|x| x as usize);
+    let [ex, r, hm] = [c.experts, c.markov_rank, c.hc_mult].map(|x| x as usize);
     let (o_in, hc_in, hc_map) = ((nh / og) * hd, hm * h, (2 + hm) * hm);
     let mut s = vec![
         slf("embed.weight", [v, h], bf),
@@ -159,7 +151,7 @@ fn release_rules_and_offer() {
         slices: checkpoint_slices(&cfg),
         floats: fl,
     };
-    let o = DsparkOffer::new(Box::new(fo), None, &cfg);
+    let o = DsparkOffer::new(Box::new(fo), None, &cfg).unwrap();
     assert_eq!(o.floats("mtp.0.hc_attn_scale").unwrap().len(), 3);
     assert_eq!(o.floats("mtp.2.confidence_head.proj.bias").unwrap(), [0.0]);
     let cos = o.packed_rows("__ds41_dspark.plain_cos", (1, 2)).unwrap();
@@ -268,10 +260,51 @@ fn offer_forwards_scales() {
     let d = SO::named(vec![slf("x", [4], Stored::BF16)], &[("x", 0.25), (s, 0.9)]);
     let t = SO::named(vec![slf(e, [4, 4], Stored::BF16)], &[(e, 0.75)]);
     let c = Config::small(&TargetCfg::ds41_small());
-    let o = DsparkOffer::new(Box::new(d), Some(Box::new(t)), &c);
-    let (ix, ie) = (o.input_scale("x"), o.input_scale(e));
-    assert_eq!(
-        [ix, ie, o.input_scale(s), o.input_scale("m")],
-        [Some(0.25), Some(0.75), None, None]
-    );
+    let o = DsparkOffer::new(Box::new(d), Some(Box::new(t)), &c).unwrap();
+    let got = ["x", e, s, "m"].map(|k| o.input_scale(k));
+    assert_eq!(got, [Some(0.25), Some(0.75), None, None]);
+}
+
+#[test]
+fn markov_shift_offer() {
+    let mut c = Config::small(&TargetCfg::ds41_small());
+    (c.markov_shortlist, c.markov_shift) = (16, true);
+    let fo = |floats| {
+        Box::new(FloatOffer {
+            slices: vec![],
+            floats,
+        })
+    };
+    assert!(DsparkOffer::new(fo(HashMap::new()), None, &c).is_err());
+    assert!(DsparkOffer::new(Box::new(SO::named(vec![], &[])), None, &c).is_err());
+    let (v, r) = (c.stack.vocab as usize, c.markov_rank as usize);
+    let k1 = "mtp.0.markov_head.embed.weight";
+    let k2 = "mtp.0.markov_head.head.weight";
+    let bad = HashMap::from([(k1.into(), vec![0.0; r]), (k2.into(), vec![0.0; v * r])]);
+    assert!(DsparkOffer::new(fo(bad), None, &c).is_err());
+    let mk = |a, b, s| {
+        (0..v * r)
+            .map(move |i| ((i * a % b) as f32 - s) * 0.125)
+            .collect()
+    };
+    let (w1, w2): (Vec<f32>, Vec<f32>) = (mk(13, 29, 14.0), mk(7, 23, 11.0));
+    let fl = HashMap::from([(k1.into(), w1.clone()), (k2.into(), w2.clone())]);
+    let o = DsparkOffer::new(fo(fl), None, &c).unwrap();
+    let mu = |j| {
+        (w1.iter()
+            .skip(j)
+            .step_by(r)
+            .map(|&x| f64::from(x))
+            .sum::<f64>()
+            / v as f64) as f32
+    };
+    let m: Vec<f32> = (0..r).map(mu).collect();
+    let want: Vec<f32> = w2
+        .chunks_exact(r)
+        .map(|row| row.iter().zip(&m).map(|(&a, &b)| a * b).sum())
+        .collect();
+    assert_eq!(o.floats("__ds41_dspark.w2_bias").unwrap(), want);
+    assert_eq!(o.floats("__ds41_dspark.w2_bias_rep").unwrap(), want);
+    c.markov_shift = false;
+    assert!(DsparkOffer::new(fo(HashMap::new()), None, &c).is_ok());
 }

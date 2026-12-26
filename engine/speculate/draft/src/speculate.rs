@@ -8,7 +8,8 @@ use std::rc::Rc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits_mapped};
 use tessera_engine_hooks::{
-    Error, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine, stored_device,
+    Error, Lanes, Place, PleStore, TapsIn, context_bucket, min_gather_elems, open_rank,
+    resolve_engine, stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
@@ -439,10 +440,12 @@ impl Drafter {
             && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
-                let sharded = tessera_models::dflash_shard::shard(
+                let sharded = tessera_models::dflash_shard::shard_with(
                     &graph,
                     &place.parts,
                     &recipe.pins.shares(&graph),
+                    place.moe,
+                    min_gather_elems(&recipe.shape),
                 )?;
                 place.log_whole(&graph, "drafter ", &sharded.whole);
                 place.resolve(sharded.graph, &recipe.sums)
