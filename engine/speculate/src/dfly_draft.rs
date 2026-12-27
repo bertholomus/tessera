@@ -4,6 +4,7 @@ use crate::SpecStats;
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
+use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
@@ -17,7 +18,8 @@ use tessera_speculate_draft::{DflyDrafter, SoloPool};
 pub struct DflySpeculate<'a> {
     target: &'a mut dyn Hooks,
     drafter: &'a mut DflyDrafter,
-    spec_len: SpecLen,
+    boot_spec: SpecLen,
+    policy: MtpPolicy,
     prefill_chunk: Option<usize>,
 }
 
@@ -41,15 +43,56 @@ impl<'a> DflySpeculate<'a> {
         } else {
             CostModel::mtp()
         };
-        let spec_len = SpecLen::fixed(drafter.draft_k())
+        let spec = SpecLen::fixed(drafter.draft_k())
             .with_cost(cost)
             .with_block_draft();
         Ok(Self {
             target,
             drafter,
-            spec_len,
+            boot_spec: spec.clone(),
+            policy: MtpPolicy {
+                spec,
+                suffix: SuffixCfg::default(),
+                draft_off: false,
+                residual: true,
+                wide_conf: DEFAULT_WIDE_CONF,
+            },
             prefill_chunk: None,
         })
+    }
+
+    /// Configures adaptive or truncated draft length selection.
+    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.boot_spec = spec_len.clone();
+        self.policy.spec = spec_len;
+        self
+    }
+
+    /// Takes runtime speculation knobs.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.set_live(crate::speculate::read_live(&self.boot_spec, &knob));
+        self
+    }
+
+    /// Swaps live knobs in place without dropping timing state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        self.target.set_knobs(knobs);
+        let live = crate::speculate::read_live(&self.boot_spec, &|k, n| self.target.knob(k, n));
+        self.set_live(live);
+    }
+
+    fn set_live(
+        &mut self,
+        (mut spec, suffix, _, _, draft_off, residual, wide_conf): crate::speculate::LiveSpec,
+    ) {
+        spec.sync_timing(self.policy.spec.timing());
+        self.policy = MtpPolicy {
+            spec,
+            suffix,
+            draft_off,
+            residual,
+            wide_conf,
+        };
     }
 }
 
@@ -58,7 +101,12 @@ pub fn dfly_ring_slack(drafter: &DflyDrafter) -> usize {
     tessera_lower::sliding_ring_slack(&drafter.core.graph)
 }
 
-spec_entry!(DflySpeculate<'a>, SpecLen, spec_len => with_spec_len, |s, target, req, spec, emit| run_dfly(target, s.drafter, req, spec, emit));
+spec_entry!(
+    DflySpeculate<'a>,
+    MtpPolicy,
+    policy,
+    |s, target, req, pol, emit| run_dfly(target, s.drafter, req, pol, emit)
+);
 
 struct DflyState {
     pending_start: u32,
@@ -75,6 +123,8 @@ struct DflySolo<'a> {
     mrope_delta: i32,
     wants: Wants,
     spec: Option<SpecLen>,
+    draft_off: bool,
+    ring_window: Option<usize>,
     pool: Option<SoloPool>,
 }
 
@@ -87,10 +137,11 @@ impl DflySolo<'_> {
 fn run_dfly(
     target: &mut dyn Hooks,
     drafter: &mut DflyDrafter,
-    req: SpecReq,
-    spec: SpecLen,
+    mut req: SpecReq,
+    pol: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
+    req.residual = pol.residual;
     let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
     let max_ctx = drafter.map_solo_cap(target, lim, bad)?;
     check_solo_pair(
@@ -107,12 +158,15 @@ fn run_dfly(
         .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32);
     target.set_slot_visual_local(0, visual);
     let wants = drafter.draft_wants();
+    let ring_window = drafter.ring_window();
     let mut solo = DflySolo {
         d: drafter,
         max_ctx,
         mrope_delta,
         wants,
-        spec: Some(spec),
+        spec: Some(pol.spec),
+        draft_off: pol.draft_off,
+        ring_window,
         pool: None,
     };
     run_solo(target, &mut solo, req, emit)
@@ -120,6 +174,14 @@ fn run_dfly(
 
 impl SoloDraft for DflySolo<'_> {
     type State = DflyState;
+
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        if self.draft_off {
+            return false;
+        }
+        self.ring_window
+            .is_none_or(|w| pos + len > prompt_len.saturating_sub(w))
+    }
 
     fn set_max_ctx(&mut self, max_ctx: usize) {
         self.max_ctx = self.max_ctx.min(max_ctx);
@@ -186,6 +248,10 @@ impl SoloDraft for DflySolo<'_> {
         (start, bonus_tok, rem): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
+        if self.draft_off {
+            st.last_lp = None;
+            return Ok(None);
+        }
         let need = start + self.d.block();
         if rem == 0 {
             let end = (st.pending_start as usize + st.pending_len).max(need);

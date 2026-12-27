@@ -100,9 +100,9 @@ impl<'a> Speculate<'a> {
     }
 }
 
-type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool, usize);
+pub(crate) type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool, usize);
 
-fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
+pub(crate) fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
     (
         boot.tuned(knob),
         SuffixCfg::from_knob(knob),
