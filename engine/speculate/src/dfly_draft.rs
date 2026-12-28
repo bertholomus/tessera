@@ -3,16 +3,14 @@
 use crate::SpecStats;
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::spec_entry;
-use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
+use crate::spec_loop::{check_solo_init, spec_entry};
+use crate::suffix::MtpPolicy;
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
-use tessera_speculate_core::follow::{
-    check_solo_pair, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
-};
-use tessera_speculate_draft::{DflyDrafter, SoloPool};
+use tessera_speculate_core::follow::{check_solo_pair, solo_max_ctx, solo_target_unmanaged};
+use tessera_speculate_draft::{DflyDrafter, PagedPool, SoloPool};
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.
 pub struct DflySpeculate<'a> {
@@ -26,18 +24,12 @@ pub struct DflySpeculate<'a> {
 impl<'a> DflySpeculate<'a> {
     /// Pairs a tapped Hy4-flash target with its built-in DFly2 drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut DflyDrafter) -> Result<Self, Error> {
-        if target.rank().is_none() {
-            check_solo_pair(
-                target,
-                drafter.tap_width(),
-                None,
-                Some(drafter.draft_k()),
-                false,
-            )?;
-            if solo_local_bad(target, drafter.solo_unmanaged()) {
-                return Err(Error::Rows);
-            }
-        }
+        check_solo_init(
+            target,
+            drafter.tap_width(),
+            (None, Some(drafter.draft_k()), false),
+            drafter.solo_unmanaged(),
+        )?;
         let cost = if drafter.has_conf() {
             CostModel::dflash()
         } else {
@@ -50,49 +42,9 @@ impl<'a> DflySpeculate<'a> {
             target,
             drafter,
             boot_spec: spec.clone(),
-            policy: MtpPolicy {
-                spec,
-                suffix: SuffixCfg::default(),
-                draft_off: false,
-                residual: true,
-                wide_conf: DEFAULT_WIDE_CONF,
-            },
+            policy: MtpPolicy::new(spec),
             prefill_chunk: None,
         })
-    }
-
-    /// Configures adaptive or truncated draft length selection.
-    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.boot_spec = spec_len.clone();
-        self.policy.spec = spec_len;
-        self
-    }
-
-    /// Takes runtime speculation knobs.
-    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.set_live(crate::speculate::read_live(&self.boot_spec, &knob));
-        self
-    }
-
-    /// Swaps live knobs in place without dropping timing state.
-    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
-        self.target.set_knobs(knobs);
-        let live = crate::speculate::read_live(&self.boot_spec, &|k, n| self.target.knob(k, n));
-        self.set_live(live);
-    }
-
-    fn set_live(
-        &mut self,
-        (mut spec, suffix, _, _, draft_off, residual, wide_conf): crate::speculate::LiveSpec,
-    ) {
-        spec.sync_timing(self.policy.spec.timing());
-        self.policy = MtpPolicy {
-            spec,
-            suffix,
-            draft_off,
-            residual,
-            wide_conf,
-        };
     }
 }
 
@@ -105,6 +57,7 @@ spec_entry!(
     DflySpeculate<'a>,
     MtpPolicy,
     policy,
+    boot = boot_spec,
     |s, target, req, pol, emit| run_dfly(target, s.drafter, req, pol, emit)
 );
 
@@ -183,20 +136,8 @@ impl SoloDraft for DflySolo<'_> {
             .is_none_or(|w| pos + len > prompt_len.saturating_sub(w))
     }
 
-    fn set_max_ctx(&mut self, max_ctx: usize) {
-        self.max_ctx = self.max_ctx.min(max_ctx);
-    }
-
-    fn init_pool(&mut self, _t: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
-        self.set_max_ctx(target_max_ctx);
-        let pool = SoloPool::bind_drafter(self.d);
-        self.max_ctx = self.max_ctx.min(pool.max_ctx);
-        self.pool = Some(pool);
-        Ok(())
-    }
-
-    fn set_managed_pool(&mut self, managed: bool) {
-        self.d.set_managed_pool(managed);
+    fn solo_pool(&mut self) -> Option<(&mut dyn PagedPool, &mut Option<SoloPool>, &mut usize)> {
+        Some((self.d, &mut self.pool, &mut self.max_ctx))
     }
 
     fn on_chunk(
